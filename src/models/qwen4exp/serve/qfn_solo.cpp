@@ -6,6 +6,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
+#include "basalt/models/qwen4exp/kernels/ngram.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -275,6 +276,14 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
+    // The commit has advanced the bound slot's history. Only the anchor is certain
+    // before the draft completes; verify checks the keys and appends the chosen tail.
+    auto* state = solo_bound_ ? solo_bound_ : &ss;
+    if (state->ple.ready() && state->ple.table && state->ple.table->mode() == basalt::kernels::PleIo::Direct) {
+        uint32_t rows[basalt::kernels::PLE_N_HEADS];
+        basalt::kernels::ngram_rows(&anchor, state->ple_prev, 1, state->ple.consts, rows);
+        state->ple.table->prefetch_batch(rows, 1);
+    }
     solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
     // P8-1 D-1/D-2: the read-back counts only when take's sync and the stream after it went idle without an error (the
     // commit graph's own stream is waited for at the boundary: decode_grow_settled).  With the capability on, an error

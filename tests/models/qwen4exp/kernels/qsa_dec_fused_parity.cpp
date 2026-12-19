@@ -169,15 +169,18 @@ int main(int argc, char** argv) {
             a.k_q4 = x.k4; a.v_q4 = x.v4; a.kv_fp4 = fp4;
             a.idx_raw = raw; a.idx_k_norm = iknorm; a.tail = x.tail; a.dead = x.dead; a.pooled = x.pooled; a.pooled_stride = (int) ID;
             a.block_pos = x.bpos; a.tail_snap = x.snap; a.max_cells = max_cells; a.eps = 1e-6f;
-            if (split) {   // the indexer part, then the K/V part
+            k::QsaDecQPost b;
+            b.q_full = qfull; b.qcur = qcur[1]; b.pos_q = pos_q; b.q_norm = qnorm; b.q_idx = qidx[1]; b.pos_i = pos_i;
+            b.idx_q_norm = iqnorm; b.eps = 1e-6f; b.rot = q4;
+            if (argc > 5 && std::atoi(argv[5])) {
+                k::qsa_dec_idx_post(a, b, n, s, sc, cs);
+                a.part = b.part = 1;
+            } else if (split) {   // the indexer part, then the K/V part
                 a.part = 2;
                 k::qsa_dec_kv_post(a, n, s, sc, cs);
                 a.part = 1;
             }
             k::qsa_dec_kv_post(a, n, s, sc, cs);
-            k::QsaDecQPost b;
-            b.q_full = qfull; b.qcur = qcur[1]; b.pos_q = pos_q; b.q_norm = qnorm; b.q_idx = qidx[1]; b.pos_i = pos_i;
-            b.idx_q_norm = iqnorm; b.eps = 1e-6f; b.rot = q4;
             k::qsa_dec_q_post(b, n, s, sc, cs);
         }
     };

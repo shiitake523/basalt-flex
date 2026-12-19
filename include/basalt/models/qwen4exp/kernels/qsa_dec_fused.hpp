@@ -63,5 +63,9 @@ struct QsaDecQPost {
 bool qsa_dec_fused_supported(const QsaShapes& s);
 void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const RopeScaling& scaling, void* stream);
 void qsa_dec_q_post(const QsaDecQPost& a, int n, const QsaShapes& s, const RopeScaling& scaling, void* stream);
+/// The indexer halves of both (part 2 of each) in one launch, the same bits: the indexer query heads of q, then the tail
+/// snapshot and the indexer appends of k. Launched programmatically inside a PdlScope (pdl.hpp).
+void qsa_dec_idx_post(const QsaDecKvPost& k, const QsaDecQPost& q, int n, const QsaShapes& s, const RopeScaling& scaling,
+                      void* stream);
 
 }  // namespace basalt::kernels

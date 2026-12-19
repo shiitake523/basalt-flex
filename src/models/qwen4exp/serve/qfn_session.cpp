@@ -293,7 +293,8 @@ int QfnSession::own_window(const float* chance, int n) const {
         return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap, e_.df_on);
     int T = 1;
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
-    while (T < cap && T - 1 < n && cum.keep(chance, T - 1)) ++T;
+    const float threshold = (e_.df_on ? 0.7f : 1.0f) * cum.th();
+    while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }
 
