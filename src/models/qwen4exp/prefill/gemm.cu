@@ -1,6 +1,9 @@
 #include <vector>
 // src/models/qwen4exp/prefill/gemm.cu - see include/basalt/models/qwen4exp/prefill/gemm.hpp.
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
+#include "basalt/models/qwen4exp/prefill/warm_gate.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/platform/system.hpp"
 #include "basalt/kernels/dequant_bf16.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -15,6 +18,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <thread>
 
 
 #include <climits>
@@ -366,44 +373,489 @@ bool Gemm::prepare_handle(std::string& err) {
     cudaDeviceSynchronize();
     note(cublasSetWorkspace(h, nullptr, 0), "cublasSetWorkspace");
     cudaFree(tmp);
+    mark_ple_warmed(dev, warm_t);   // the prompt path does not warm these row counts again
     return true;
 }
 
-void Gemm::warm_ple_products(int64_t rows) {
-    static std::mutex mu;
-    static std::set<std::pair<int, int64_t>> done;
-    static std::vector<std::future<void>> pending;
+// ---------------------------------------------------------------- the PLE warm-ups (P7-N2-4R-2A)
+// One worker thread runs them one at a time, each only when warm::admit lets it (warm_gate.hpp); a drain cancels the
+// queued ones and waits for the running one (a VRAM change, an own-memory read, the engine's end).
+namespace {
+
+struct WarmJob {
+    int dev = 0;
+    int64_t rows = 0, E = 0, HD = 0;
+};
+
+struct Warmer {
+    std::mutex mu;
+    std::condition_variable cv, idle_cv;
+    std::deque<WarmJob> q;
+    bool running = false, stop = false;
+    std::thread th;
+    warm::Table table;
+    // the status words' figures (warm::Snapshot)
+    std::atomic<uint64_t> buffers{0}, own{0}, planned{0}, inflight{0}, max_admitted{0};
+    // what failed releases left held (not counted as back), the warms whose release failed, the products launched
+    // (tests), the test-only fault point (warm::Fault)
+    std::atomic<uint64_t> unreleased{0}, gemm_calls{0};
+    std::atomic<int> release_failed{0}, fault{0}, fatal_code{0};
+    bool disabled() const { return warm::warms_disabled(release_failed.load(), unreleased.load(), fatal_code.load()); }
+    std::atomic<bool> loaned{false};
+    std::atomic<int64_t> start_reserve_mib{0}, live_reserve_mib{0};
+    ~Warmer() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            q.clear();
+            stop = true;
+        }
+        cv.notify_all();
+        if (th.joinable()) th.join();
+    }
+};
+Warmer& warmer() {
+    static Warmer w;
+    return w;
+}
+
+bool trace_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("BASALT_PREFILL_TRACE");
+        return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+double trace_ms() {   // milliseconds since the first call (the log's own time has whole seconds)
+    static const auto t0 = std::chrono::steady_clock::now();
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+double mib(uint64_t b) { return (double) b / 1048576.0; }
+
+warm::Reading read_now() {
+    warm::Reading r;
+    size_t f = 0, t = 0;
+    if (cudaMemGetInfo(&f, &t) == cudaSuccess) {
+        r.cuda_ok = true;
+        r.cuda_free = (uint64_t) f;
+    } else {
+        (void) cudaGetLastError();
+    }
+    size_t nf = 0, nt = 0;
+    if (basalt::core::nvml_device_memory(nf, nt)) {
+        r.nvml_ok = true;
+        r.nvml_free = (uint64_t) nf;
+    }
+    r.nvml_required = basalt::platform::gpu_memory_pages() && !basalt::core::current_device_integrated();
+    return r;
+}
+std::string reading_words(const warm::Reading& r, const char* tag) {
+    char b[160];
+    std::snprintf(b, sizeof b, "%s_cuda_mib=%s %s_nvml_mib=%s", tag,
+                  r.cuda_ok ? std::to_string((long long) (r.cuda_free >> 20)).c_str() : "-", tag,
+                  r.nvml_ok ? std::to_string((long long) (r.nvml_free >> 20)).c_str() : "-");
+    return b;
+}
+uint64_t usable(const warm::Reading& r) { return warm::usable_of(r); }
+
+uint64_t warm_floor(const Warmer& w) { return warm::floor_bytes(w.start_reserve_mib.load(), w.live_reserve_mib.load()); }
+
+// the numbers warm::fatal_cuda knows, checked against the runtime's own
+static_assert((int) cudaErrorECCUncorrectable == 214 && (int) cudaErrorNvlinkUncorrectable == 220 &&
+                  (int) cudaErrorContained == 226 && (int) cudaErrorIllegalAddress == 700 &&
+                  (int) cudaErrorLaunchTimeout == 702 && (int) cudaErrorContextIsDestroyed == 709 &&
+                  (int) cudaErrorAssert == 710 && (int) cudaErrorHardwareStackError == 714 &&
+                  (int) cudaErrorIllegalInstruction == 715 && (int) cudaErrorMisalignedAddress == 716 &&
+                  (int) cudaErrorInvalidAddressSpace == 717 && (int) cudaErrorInvalidPc == 718 &&
+                  (int) cudaErrorLaunchFailure == 719 && (int) cudaErrorTensorMemoryLeak == 721 &&
+                  (int) cudaErrorMpsClientTerminated == 810 && (int) cudaErrorExternalDevice == 911,
+              "warm::kFatalCuda no longer matches cudaError_t");
+
+// a step's CUDA result: a fatal error (the context lost) is kept, the first one only
+void note_fatal(Warmer& w, cudaError_t e, int64_t rows, const char* what) {
+    if (e == cudaSuccess || !warm::fatal_cuda((int) e)) return;
+    int none = 0;
+    if (w.fatal_code.compare_exchange_strong(none, (int) e))
+        basalt::log::error("basalt", "prefill gemm: the warm-up at %lld rows: %s: %s (fatal)", (long long) rows, what,
+                           cudaGetErrorString(e));
+}
+
+// One warm: the admission on fresh readings, the handle (measured), the admission again with the handle in the
+// readings, the buffers, a check that the card did not fall under the reserve meanwhile (another process can take
+// memory between a reading and an allocation), the two products, the release.  The CUDA calls are synchronous where
+// the state must be known (the stream is synchronized before the memory goes back).  A CUDA or cuBLAS failure is
+// logged as a warning whether the trace is on or not (a skip for want of room is not a failure); after a failed step
+// nothing that depends on it runs; memory a failed release left held stays counted (Warmer::unreleased) and stops the
+// warms for the rest of the process.
+warm::State run_warm(Warmer& w, const WarmJob& j, uint64_t& usable_at) {
+    const double t0 = trace_ms();
+    const warm::Fault fault = (warm::Fault) w.fault.load();
+    const int fatal_before = w.fatal_code.load();
+    usable_at = 0;
+    if (w.disabled()) {   // a warm before this one did not end cleanly (a failed release, a fatal CUDA error)
+        if (trace_on())
+            basalt::log::info("basalt", "prefill-trace warm rows=%lld decision=refuse why=disabled unreleased_mib=%.0f "
+                                        "release_failed=%d fatal=%d at_ms=%.1f",
+                              (long long) j.rows, mib(w.unreleased.load()), w.release_failed.load(), w.fatal_code.load(), t0);
+        return warm::State::failed;
+    }
+    {
+        const cudaError_t e = fault == warm::Fault::set_device ? cudaErrorInvalidDevice : cudaSetDevice(j.dev);
+        if (e != cudaSuccess) {
+            (void) cudaGetLastError();
+            basalt::log::warn("basalt", "prefill gemm: the warm-up at %lld rows: cudaSetDevice(%d): %s; not run",
+                              (long long) j.rows, j.dev, cudaGetErrorString(e));
+            note_fatal(w, e, j.rows, "cudaSetDevice");
+            return warm::State::failed;
+        }
+    }
+    const warm::Need need = warm::ple_need(j.rows, j.E, j.HD);
+    const uint64_t floor = warm_floor(w);
+    const warm::Reading r0 = read_now();
+    // others = 0: warms run one at a time, and the prompt's own buffers are allocated (in the readings) before a warm
+    // is queued, with every warm drained first (QfnRead::lend)
+    const warm::Decision d0 = warm::admit(r0, need.total(), 0, floor);
+    usable_at = d0.usable;
+    char head[256];
+    std::snprintf(head, sizeof head, "prefill-trace warm rows=%lld need_buf_mib=%.0f handle_est_mib=%.0f floor_mib=%.0f %s",
+                  (long long) j.rows, mib(need.buffers), mib(need.handle), mib(floor), reading_words(r0, "free0").c_str());
+    if (!d0.admit) {
+        if (trace_on())
+            basalt::log::info("basalt", "%s decision=skip why=%s usable_mib=%.0f want_mib=%.0f at_ms=%.1f", head,
+                              warm::why_name(d0.why), mib(d0.usable), mib(need.total() + floor), t0);
+        return warm::State::skipped;
+    }
+    w.inflight = need.total();
+    {
+        uint64_t m = w.max_admitted.load();
+        while (need.total() > m && !w.max_admitted.compare_exchange_weak(m, need.total())) {}
+    }
+    const auto fail = [&](const char* what, const char* detail) {
+        basalt::log::warn("basalt", "prefill gemm: the warm-up at %lld rows: %s: %s", (long long) j.rows, what, detail);
+    };
+    cublasHandle_t h = nullptr;
+    cudaStream_t st = nullptr;
+    uint8_t* tmp = nullptr;
+    const char* outcome = "done";
+    warm::State state = warm::State::done;
+    double t_handle = 0, t_alloc = 0, t_gemm = 0, t_free = 0;
+    warm::Reading r1, r2, r3;
+    const double th0 = trace_ms();
+    if (const cublasStatus_t cs = cublasCreate(&h); cs != CUBLAS_STATUS_SUCCESS) {
+        h = nullptr;
+        fail("cublasCreate", ("cuBLAS status " + std::to_string((int) cs)).c_str());
+        outcome = "handle_failed";
+        state = warm::State::failed;
+    } else if (const cudaError_t e = cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking); e != cudaSuccess) {
+        st = nullptr;
+        (void) cudaGetLastError();
+        fail("cudaStreamCreateWithFlags", cudaGetErrorString(e));
+        note_fatal(w, e, j.rows, "cudaStreamCreateWithFlags");
+        outcome = "handle_failed";
+        state = warm::State::failed;
+    }
+    t_handle = trace_ms() - th0;
+    r1 = read_now();
+    if (state == warm::State::done && !warm::admit(r1, need.buffers, 0, floor).admit) {
+        outcome = "aborted_after_handle";
+        state = warm::State::aborted;
+    }
+    if (state == warm::State::done) {
+        const double ta0 = trace_ms();
+        if (const cudaError_t e = cudaMalloc((void**) &tmp, (size_t) need.buffers); e != cudaSuccess) {
+            (void) cudaGetLastError();
+            tmp = nullptr;
+            char b[96];
+            std::snprintf(b, sizeof b, "%s (%.0f MiB)", cudaGetErrorString(e), mib(need.buffers));
+            fail("cudaMalloc", b);
+            note_fatal(w, e, j.rows, "cudaMalloc");
+            outcome = "alloc_refused";
+            state = warm::State::failed;
+        }
+        t_alloc = trace_ms() - ta0;
+        r2 = read_now();
+        // the card under the reserve with the buffers out: something else took memory since the readings - give it back
+        // without running the products
+        if (tmp != nullptr && (!r2.cuda_ok || (r2.nvml_required && !r2.nvml_ok) || usable(r2) + warm::kMargin < floor)) {
+            outcome = "aborted_below_reserve";
+            state = warm::State::aborted;
+        }
+    }
+    if (state == warm::State::done) {
+        const double tg0 = trace_ms();
+        const size_t wb = (size_t) std::max(j.HD, j.E) * (size_t) j.E * 2, xb = (size_t) j.rows * (size_t) j.E * 2,
+                     yb = (size_t) j.rows * (size_t) std::max(j.HD, j.E) * 4;
+        void *W = tmp, *X = tmp + wb, *ws = tmp + wb + xb + yb;
+        float* Y = (float*) (tmp + wb + xb);
+        const float alpha = 1.0f, beta = 0.0f;
+        // the set-up: a failed step stops it, and no product runs after it
+        const char* setup_failed = nullptr;
+        std::string setup_detail;
+        if (const cudaError_t e = fault == warm::Fault::setup ? cudaErrorInvalidValue : cudaMemsetAsync(tmp, 0, wb + xb, st);
+            e != cudaSuccess) {
+            setup_failed = "cudaMemsetAsync";
+            setup_detail = cudaGetErrorString(e);
+            note_fatal(w, e, j.rows, "cudaMemsetAsync");
+        } else if (const cublasStatus_t cs = cublasSetStream(h, st); cs != CUBLAS_STATUS_SUCCESS) {
+            setup_failed = "cublasSetStream";
+            setup_detail = "cuBLAS status " + std::to_string((int) cs);
+        } else if (const cublasStatus_t cs2 = cublasSetWorkspace(h, ws, (size_t) warm::kWorkspace); cs2 != CUBLAS_STATUS_SUCCESS) {
+            setup_failed = "cublasSetWorkspace";
+            setup_detail = "cuBLAS status " + std::to_string((int) cs2);
+        }
+        if (setup_failed != nullptr) {
+            (void) cudaGetLastError();
+            fail(setup_failed, setup_detail.c_str());
+            outcome = "setup_failed";
+            state = warm::State::failed;
+        } else {
+            bool first = true;
+            for (const int64_t n : {j.HD, j.E}) {   // a failed product stops the rest
+                cublasStatus_t cs = CUBLAS_STATUS_EXECUTION_FAILED;
+                if (!(first && fault == warm::Fault::first_gemm)) {
+                    cs = cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) j.rows, (int) j.E, &alpha, W, CUDA_R_16BF,
+                                      (int) j.E, X, CUDA_R_16BF, (int) j.E, &beta, Y, CUDA_R_32F, (int) n,
+                                      CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                    ++w.gemm_calls;
+                }
+                first = false;
+                if (cs != CUBLAS_STATUS_SUCCESS) {
+                    fail("cublasGemmEx", ("cuBLAS status " + std::to_string((int) cs)).c_str());
+                    outcome = "gemm_failed";
+                    state = warm::State::failed;
+                    break;
+                }
+            }
+            if (const cudaError_t e = fault == warm::Fault::fatal ? cudaErrorIllegalAddress : cudaStreamSynchronize(st);
+                e != cudaSuccess) {
+                (void) cudaGetLastError();
+                fail("cudaStreamSynchronize", cudaGetErrorString(e));
+                note_fatal(w, e, j.rows, "cudaStreamSynchronize");
+                if (state == warm::State::done) outcome = "sync_failed";
+                state = warm::State::failed;
+            }
+        }
+        t_gemm = trace_ms() - tg0;
+    }
+    // the release: each step's result is kept; memory that did not go back is not counted as back
+    const double tf0 = trace_ms();
+    warm::Release rel;
+    if (st != nullptr) {
+        const cudaError_t e = cudaStreamSynchronize(st);
+        rel.sync_ok = e == cudaSuccess;
+        note_fatal(w, e, j.rows, "cudaStreamSynchronize (release)");
+    }
+    if (tmp != nullptr) {
+        const cudaError_t e = fault == warm::Fault::free ? cudaErrorInvalidValue : cudaFree(tmp);
+        rel.free_ok = e == cudaSuccess;
+        note_fatal(w, e, j.rows, "cudaFree");
+    }
+    if (h != nullptr) rel.handle_ok = cublasDestroy(h) == CUBLAS_STATUS_SUCCESS;
+    if (st != nullptr) {
+        const cudaError_t e = cudaStreamDestroy(st);
+        rel.stream_ok = e == cudaSuccess && fault != warm::Fault::stream_destroy;
+        note_fatal(w, e, j.rows, "cudaStreamDestroy");
+    }
+    const cudaError_t last = cudaGetLastError();
+    t_free = trace_ms() - tf0;
+    const uint64_t left = warm::unreleased_bytes(rel, tmp != nullptr, need.buffers, h != nullptr);
+    char rel_words[96];
+    std::snprintf(rel_words, sizeof rel_words, "sync:%s,free:%s,handle:%s,stream:%s", rel.sync_ok ? "ok" : "fail",
+                  rel.free_ok ? "ok" : "fail", rel.handle_ok ? "ok" : "fail", rel.stream_ok ? "ok" : "fail");
+    if (!rel.clean()) {
+        w.unreleased += left;
+        ++w.release_failed;
+        char b[192];
+        std::snprintf(b, sizeof b, "%s (%s); %.0f MiB not given back, no more warm-ups in this process", rel_words,
+                      last != cudaSuccess ? cudaGetErrorString(last) : "no CUDA error", mib(left));
+        fail("release", b);
+        if (state == warm::State::done) outcome = "release_failed";
+        state = warm::State::failed;
+    }
+    if (w.fatal_code.load() != 0 && fatal_before == 0) {   // this warm met it
+        outcome = "fatal_cuda_error";
+        state = warm::State::failed;
+        basalt::log::error("basalt", "prefill gemm: the warm-up at %lld rows met a fatal CUDA error (%s): the context cannot "
+                                     "be used again; no more warm-ups, and the engine stops at its next prompt step",
+                           (long long) j.rows, cudaGetErrorString((cudaError_t) w.fatal_code.load()));
+    }
+    r3 = read_now();
+    w.inflight = w.unreleased.load();   // what is still held: 0 after a clean release
+    if (trace_on()) {
+        const long long handle_mib = r0.nvml_ok && r1.nvml_ok && r0.nvml_free > r1.nvml_free
+                                         ? (long long) ((r0.nvml_free - r1.nvml_free) >> 20) : 0;
+        basalt::log::info("basalt", "%s decision=admit outcome=%s handle_measured_mib=%lld %s %s %s release=%s "
+                                    "unreleased_mib=%.0f handle_ms=%.1f alloc_ms=%.1f gemm_ms=%.1f free_ms=%.1f "
+                                    "total_ms=%.1f concurrent=1 at_ms=%.1f",
+                          head, outcome, handle_mib, reading_words(r1, "free1").c_str(), reading_words(r2, "free2").c_str(),
+                          reading_words(r3, "free3").c_str(), rel_words, mib(left), t_handle, t_alloc, t_gemm, t_free,
+                          trace_ms() - t0, t0);
+    }
+    return state;
+}
+
+void warm_loop(Warmer& w) {
+    std::unique_lock<std::mutex> lk(w.mu);
+    for (;;) {
+        w.cv.wait(lk, [&] { return w.stop || !w.q.empty(); });
+        if (w.q.empty()) {
+            if (w.stop) return;
+            continue;
+        }
+        const WarmJob j = w.q.front();
+        w.q.pop_front();
+        w.running = true;
+        w.table.set(j.dev, j.rows, warm::State::running);
+        lk.unlock();
+        uint64_t usable_at = 0;
+        const warm::State s = run_warm(w, j, usable_at);
+        lk.lock();
+        w.table.set(j.dev, j.rows, s, usable_at);
+        w.running = false;
+        w.idle_cv.notify_all();
+    }
+}
+
+}  // namespace
+
+void Gemm::warm_ple_products(const std::vector<int64_t>& rows, const WarmPlan* plan) {
+    warm_ple_products_at(rows, basalt::kernels::ple_n_embd(), basalt::kernels::ple_hc_dim(), plan);
+}
+
+void Gemm::warm_ple_products_at(const std::vector<int64_t>& rows, int64_t E, int64_t HD, const WarmPlan* plan) {
     int dev = 0;
     cudaGetDevice(&dev);
-    if (rows <= 0) return;
-    const int64_t E = basalt::kernels::ple_n_embd(), HD = basalt::kernels::ple_hc_dim();
-    std::lock_guard<std::mutex> lk(mu);
-    if (!done.insert({dev, rows}).second) return;
-    pending.push_back(std::async(std::launch::async, [dev, rows, E, HD] {
-        cudaSetDevice(dev);
-        cublasHandle_t h = nullptr;
-        cudaStream_t st = nullptr;
-        uint8_t* tmp = nullptr;
-        const size_t wb = (size_t) std::max(HD, E) * E * 2, xb = (size_t) rows * E * 2, yb = (size_t) rows * std::max(HD, E) * 4,
-                     wsb = 32u << 20;   // the prompt path's cuBLAS workspace (GEMM_WS)
-        if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
-            cudaMalloc((void**) &tmp, wb + xb + yb + wsb) == cudaSuccess) {
-            void *W = tmp, *X = tmp + wb, *ws = tmp + wb + xb + yb;
-            float* Y = (float*) (tmp + wb + xb);
-            const float alpha = 1.0f, beta = 0.0f;
-            cudaMemsetAsync(tmp, 0, wb + xb, st);
-            cublasSetStream(h, st);
-            cublasSetWorkspace(h, ws, wsb);
-            for (const int64_t n : {HD, E})
-                cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) rows, (int) E, &alpha, W, CUDA_R_16BF, (int) E, X,
-                             CUDA_R_16BF, (int) E, &beta, Y, CUDA_R_32F, (int) n, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-            cudaStreamSynchronize(st);
+    Warmer& w = warmer();
+    const warm::Reading r = read_now();
+    const uint64_t floor = warm_floor(w);
+    uint64_t planned = 0;
+    std::string listed;
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        if (w.stop) return;
+        for (const int64_t n : rows) {
+            if (n <= 0) continue;
+            const warm::Need need = warm::ple_need(n, E, HD);
+            const warm::State was = w.table.get(dev, n);
+            // after a failed release (memory left held) the process runs no more warms
+            const bool queue = !w.disabled() && w.table.plan(dev, n, usable(r));
+            if (queue) {
+                w.q.push_back(WarmJob{dev, n, E, HD});
+                planned = std::max(planned, need.total());
+            }
+            if (trace_on()) {
+                // the decision the warm would get now (the worker decides again on its own readings)
+                const warm::Decision d = warm::admit(r, need.total(), 0, floor);
+                char b[160];
+                std::snprintf(b, sizeof b, " %lld:%s%s:%.0fMiB:%s", (long long) n, warm::state_name(was),
+                              queue ? "->queued" : "", mib(need.total()),
+                              w.disabled() ? "disabled" : d.admit ? "fits" : warm::why_name(d.why));
+                listed += b;
+            }
         }
-        if (h != nullptr) cublasDestroy(h);
-        if (st != nullptr) cudaStreamDestroy(st);
-        if (tmp != nullptr) cudaFree(tmp);
-        (void) cudaGetLastError();
-    }));
+        w.planned = planned;
+        if (!w.q.empty() && !w.th.joinable()) w.th = std::thread([&w] { warm_loop(w); });
+    }
+    w.cv.notify_all();
+    if (trace_on()) {
+        std::string chunks;
+        if (plan != nullptr)
+            for (const int64_t c : plan->chunk_lens) chunks += (chunks.empty() ? "" : ",") + std::to_string((long long) c);
+        basalt::log::info("basalt", "prefill-trace plan tokens=%lld chunks=%s sb_max=%lld region_mib=%.0f floor_mib=%.0f %s "
+                                    "rows(row:state:need:now)=%s planned_max_mib=%.0f at_ms=%.1f",
+                          (long long) (plan ? plan->tokens : 0), chunks.c_str(), (long long) (plan ? plan->sb_max : 0),
+                          plan ? mib(plan->region_bytes) : 0.0, mib(floor), reading_words(r, "free").c_str(),
+                          listed.c_str(), mib(planned), trace_ms());
+    }
+}
+
+void Gemm::drain_ple_warms() {
+    Warmer& w = warmer();
+    std::unique_lock<std::mutex> lk(w.mu);
+    const int cancelled = w.table.cancel_queued();
+    w.q.clear();
+    w.idle_cv.wait(lk, [&] { return !w.running; });
+    if (trace_on() && cancelled > 0) basalt::log::info("basalt", "prefill-trace drain cancelled=%d at_ms=%.1f", cancelled, trace_ms());
+}
+
+void Gemm::stop_ple_warms() {
+    Warmer& w = warmer();
+    drain_ple_warms();
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        w.stop = true;
+    }
+    w.cv.notify_all();
+    if (w.th.joinable()) w.th.join();
+}
+
+void Gemm::set_ple_warm_reserve(int64_t start_mib, int64_t live_mib) {
+    warmer().start_reserve_mib = start_mib;
+    warmer().live_reserve_mib = live_mib;
+}
+
+void Gemm::note_prompt_buffers(uint64_t buffers, uint64_t own, bool loaned) {
+    Warmer& w = warmer();
+    w.buffers = buffers;
+    w.own = own;
+    w.loaned = loaned;
+    if (trace_on())
+        basalt::log::info("basalt", "prefill-trace prompt buffers_mib=%.0f own_mib=%.0f loaned=%d required_new_mib=%.0f at_ms=%.1f",
+                          mib(buffers), mib(own), loaned ? 1 : 0, loaned ? 0.0 : mib(own), trace_ms());
+}
+
+std::string Gemm::ple_warm_info() {
+    Warmer& w = warmer();
+    warm::Snapshot s;
+    s.buffers = w.buffers;
+    s.own = w.own;
+    s.loaned = w.loaned;
+    s.floor = warm_floor(w);
+    s.planned = w.planned;
+    s.inflight = w.inflight;
+    s.max_admitted = w.max_admitted;
+    s.unreleased = w.unreleased;
+    s.release_failed = w.release_failed;
+    s.fatal = w.fatal_code;
+    {
+        std::lock_guard<std::mutex> lk(w.mu);
+        s.counts = w.table.counts();
+    }
+    return warm::info_words(s);
+}
+
+warm::State Gemm::ple_warm_state(int dev, int64_t rows) {
+    Warmer& w = warmer();
+    std::lock_guard<std::mutex> lk(w.mu);
+    return w.table.get(dev, rows);
+}
+
+void Gemm::mark_ple_warmed(int dev, const std::vector<int64_t>& rows) {
+    Warmer& w = warmer();
+    std::lock_guard<std::mutex> lk(w.mu);
+    for (const int64_t n : rows) w.table.set(dev, n, warm::State::done);
+}
+
+void Gemm::set_ple_warm_fault(int point) { warmer().fault = point; }
+
+uint64_t Gemm::ple_warm_gemm_calls() { return warmer().gemm_calls.load(); }
+
+int Gemm::ple_warm_fatal() { return warmer().fatal_code.load(); }
+
+void Gemm::exit_if_ple_warm_fatal(const char* where) {
+    const int code = warmer().fatal_code.load();
+    if (code == 0) return;
+    // as the kernels' own checks do on a CUDA error (the context is lost): log and leave; called on the engine's own
+    // threads, never the warm worker's (the exit's handlers join that worker)
+    basalt::log::error("basalt", "%s: a prefill warm-up met a fatal CUDA error (%s) - the engine stops", where,
+                       cudaGetErrorString((cudaError_t) code));
+    std::fflush(stdout);
+    std::exit(1);
+}
+
+void Gemm::trace_free(const char* where) {
+    if (!trace_on()) return;
+    const warm::Reading r = read_now();
+    basalt::log::info("basalt", "prefill-trace free at=%s %s at_ms=%.1f", where, reading_words(r, "free").c_str(), trace_ms());
 }
 
 Gemm::~Gemm() {

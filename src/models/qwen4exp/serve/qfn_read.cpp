@@ -197,6 +197,9 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             if (p.own != nullptr && p.own_bytes < need) free_own(p);
             if (p.own_bytes < need) {
                 void* ptr = nullptr;
+                // P7-N2-4R-2A: no warm holds memory while this read decides on and takes memory of its own (a warm's
+                // admission counts what is allocated, not what another allocator is about to take)
+                basalt::prefill::Gemm::drain_ple_warms();
                 mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
                 if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
                 const bool room = mem_read && own_buffers_fit((uint64_t) free_b, own_floor, need);
@@ -236,6 +239,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                 }
                 if (p.own_now) {
                     p.lent_chunk = 0;
+                    basalt::prefill::Gemm::note_prompt_buffers(need, p.own_bytes, false);
                     continue;   // nothing is lent: no table entry moves, nothing to upload, no slot to move out
                 }
             }
@@ -247,6 +251,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                                  "of it stays free",
                               (long long) tokens, (long long) want, (double) need / 1073741824.0,
                               (double) free_b / 1073741824.0, (double) own_floor / 1073741824.0);
+            basalt::prefill::Gemm::note_prompt_buffers(need, 0, true);
         }
         std::vector<serve_loans::LentEntry> again;   // taken again: their slots hold no expert
         if (!p.lent.empty()) {
@@ -328,6 +333,7 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         }
     }
     head.on_chunk = nullptr;
+    rt_.pf_note();   // the prompt path's transient memory after the read (INFO pf_* for /v1/status)
     return ok;
 }
 

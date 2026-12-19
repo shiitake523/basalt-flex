@@ -65,6 +65,11 @@ struct Options : CommonOptions {
     /// `VRAM <reserve_mib>` command can give part of it back to other programs and take it again.  Off: one cudaMalloc.
     bool vram_elastic = false;
     int64_t vram_segment_mib = 512;
+    /// The serve loop's `RAM <budget_mib>` command (POST /v1/ram) grows the resident RAM tier between requests by
+    /// regions of at most this many MiB (one step each: allocate, read, register, publish) and shrinks it by whole
+    /// regions; the copy the load made is never given back.  Resident mode only.
+    int64_t ram_elastic_region_mib = 256;
+    bool ram_sync_free = false;   ///< --ram-sync-free: a shrink frees its regions itself (no free worker; P7-N2-3B)
     /// Batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
     /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  Every expert a chunk

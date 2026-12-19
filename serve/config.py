@@ -681,6 +681,10 @@ def build_parser() -> argparse.ArgumentParser:
                     help="log one line per request and the raw model text after each reply, and the engine's decode-gap warnings (--gap-warnings)")
     ap.add_argument("--request-lines", action="store_true",
                     help="echo the engine's per-request summary on stdout, for a supervisor that only sees this output")
+    ap.add_argument("--autoload", action=argparse.BooleanOptionalAction, default=True,
+                    help="load the model when a request or POST /load asks (default); --no-autoload (config "
+                         "\"autoload\": false): never by itself - generation requests get 503 while unloaded, there is no "
+                         "startup load, and POST /load needs a supervisor's X-Basalt-Load-Token (BASALT_LOAD_TOKEN_KEY)")
     ap.add_argument("--lazy", action="store_true", help="start the API unloaded; load on first request; a sidecar image encoder is dropped, --vision dynamic stays")
     ap.add_argument("--idle-unload", type=float, default=None, metavar="SECONDS",
                     help="unload the model after this many seconds without requests; the next request loads it again")

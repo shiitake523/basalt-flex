@@ -326,7 +326,7 @@ int cache_size(Context& context) {
         if (!bslot_ss.empty())
             for (const auto& u : bslot_ss[0])
                 if (u.get() != &ss) add(*u);
-        const bool windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+        const bool windows = !bslot_ss.empty() && o.batch > 1 && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
         xcache.set_elastic_tail(basalt::program::kv_tail_bytes(
             (int64_t) kv_unbacked, (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
             (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
@@ -417,6 +417,7 @@ int cache_size(Context& context) {
     if (o.expert_cache > 0) {
         basalt::log::info("basalt generate", "expert cache %lld slots, %.2f GiB of VRAM; policy is",
                      (long long) xcache.slots(), xcache.gib());
+        basalt::prefill::Gemm::trace_free("after_expert_cache");   // P7-N2-4R-2A: the start's free memory, step by step
         xcache.set_per_layer_admission(false);
         // A GPU expert and the CPU's compute the same quantized expert with different float order, so a near-tie can
         // flip against a cache-off run; neither output is more correct than the other.  (native_expert_parity,

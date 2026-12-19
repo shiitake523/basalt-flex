@@ -14,7 +14,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
+#include "basalt/models/qwen4exp/prefill/warm_gate.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 
 namespace basalt::prefill {
@@ -31,11 +33,50 @@ public:
     /// figure the cache is sized from.
     static bool prepare_handle(std::string& err);
 
-    /// The PLE block's two BF16 products at `rows` tokens (the key's and the value's shapes), run once on a thread of their
-    /// own over zeroed memory: cuBLAS loads the kernel it picks for a new row count on its first launch (ten-odd
-    /// milliseconds), which a chunk's last, shorter sub-batch would otherwise pay with the GPU idle.  A row count is
-    /// warmed once per process; the call returns at once.
-    static void warm_ple_products(int64_t rows);
+    /// What a prompt's warm plan is made of (the trace prints it): its tokens, chunk lengths, the largest sub-batch and the
+    /// layout region the sub-batches are cut from.
+    struct WarmPlan {
+        int64_t tokens = 0, sb_max = 0;
+        uint64_t region_bytes = 0;
+        std::vector<int64_t> chunk_lens;
+    };
+    /// The PLE block's two BF16 products at each of `rows` row counts (the key's and the value's shapes), run on zeroed
+    /// memory of their own: cuBLAS loads the kernel it picks for a new row count on its first launch (ten-odd
+    /// milliseconds), which a chunk's sub-batch would otherwise pay with the GPU idle.  The call queues them and returns
+    /// at once.  P7-N2-4R-2A: one worker runs them one at a time, each only when its memory and handle fit above the
+    /// reserve and its margin on both the CUDA and the NVML reading (warm_gate.hpp; none without the readings a paging
+    /// driver needs).  A row count is warmed once per process; one skipped for want of room is planned again only when
+    /// the free memory has grown by the margin; a failed or aborted one is not tried again.
+    static void warm_ple_products(const std::vector<int64_t>& rows, const WarmPlan* plan = nullptr);
+    /// The same at explicit widths (the tests' small shapes).
+    static void warm_ple_products_at(const std::vector<int64_t>& rows, int64_t E, int64_t HD, const WarmPlan* plan = nullptr);
+    /// Cancels the queued warms and waits for the running one: no warm holds memory when it returns (a VRAM change, a
+    /// read that allocates memory of its own).
+    static void drain_ple_warms();
+    /// The drain, then the worker thread ends (the engine's end).
+    static void stop_ple_warms();
+    /// The reserve the warms leave free (with the margin): the one the engine started with and the one the last VRAM
+    /// change set; the larger counts.
+    static void set_ple_warm_reserve(int64_t start_mib, int64_t live_mib);
+    /// The prompt's buffers as the read laid them out: `buffers` bytes, in lent cache slots or in `own` bytes of its own.
+    static void note_prompt_buffers(uint64_t buffers, uint64_t own, bool loaned);
+    /// The INFO words of the prompt path's transient memory (warm::info_words).
+    static std::string ple_warm_info();
+    /// A row count's warm state on a device (tests).
+    static warm::State ple_warm_state(int dev, int64_t rows);
+    /// Row counts warmed elsewhere (the start's warm-up): marked done.
+    static void mark_ple_warmed(int dev, const std::vector<int64_t>& rows);
+    /// Tests only: the warm step that reports a failure instead of running (int of warm::Fault; 0 = none).
+    static void set_ple_warm_fault(int point);
+    /// Tests only: the warms' cuBLAS products launched so far in the process.
+    static uint64_t ple_warm_gemm_calls();
+    /// The fatal CUDA error a warm met (warm::fatal_cuda: the context is lost), 0 when none.
+    static int ple_warm_fatal();
+    /// When a warm met a fatal CUDA error: logs it and ends the process with 1, as the kernels' own checks do on a
+    /// CUDA error.  Called on the engine's threads between prompt steps (never on the warm worker's).
+    static void exit_if_ple_warm_fatal(const char* where);
+    /// BASALT_PREFILL_TRACE=1: one line with the CUDA and NVML free memory now, named `where`.
+    static void trace_free(const char* where);
 
     /// `scratch_elems`: BF16 elements of the dequantization scratch (the largest weight dequantized at once).
     bool init(void* stream, int64_t scratch_elems, std::string& err);

@@ -992,6 +992,7 @@ bool Runtime::batch_round() {
             if (!slot_window_finish(b, w)) return false;
             stats_lookups_end();
         }
+        ram_mid_at_round_end(act, any_reading);
         return true;
     }
     const int n_act = (int) act.size();
@@ -1186,7 +1187,20 @@ bool Runtime::batch_round() {
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (measured) spolicy.observe(round_tokens, round_ms);
     if (draft_cost_on() && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
+    ram_mid_at_round_end(act, any_reading);
     return true;
+}
+
+// RAM_MID at a batch round's end (a request runs in a batch slot even with one running): only a lone slot that decodes
+// - no prompt rows read this round, no split-pipeline window of it still in flight, not stopping - so nothing of the
+// round is left running: its windows committed, its tokens out, its drafts read back (slot_window_end).  The RAM change
+// drains the rest itself (ram_command).  Several slots, a prompt read or a pipelined window: the next lone round, or
+// the idle point.
+void Runtime::ram_mid_at_round_end(const std::vector<int>& act, bool any_reading) {
+    if (!ram_mid_.pending() || act.size() != 1 || any_reading) return;
+    const int b = act[0];
+    if (pipeline_slot_inflight(b) || !bs[(size_t) b].active || bs[(size_t) b].stop) return;
+    apply_pending_ram_mid(true);
 }
 
 }  // namespace basalt::program::serve

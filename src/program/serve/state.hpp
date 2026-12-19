@@ -30,6 +30,8 @@
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 
+#include "ram_mid.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -115,6 +117,12 @@ public:
     virtual bool next_batch_window() = 0;
     virtual void probe_command(const std::string& line, std::string& e) = 0;
     virtual bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) = 0;
+    /// `RAM [budget_mib]` between requests: one `RAM status=...` reply line (written, or into `reply`).
+    virtual bool ram_command(const std::string& cmd, std::string& e, std::string* reply = nullptr) {
+        (void) cmd; (void) reply;
+        e = "RAM: this model cannot resize its RAM expert tier";
+        return false;
+    }
     virtual void sleep_command(bool down, std::string& e) = 0;
     virtual void between_requests(const std::string& line) = 0;
     virtual Flow run_request() = 0;
@@ -198,6 +206,14 @@ public:
     /// are active (their rounds run on this thread); dispatch's idle branch answers a TRACE left pending when a
     /// batch ended.  Command thread only.
     void trace_reply(bool wait);
+    /// RAM_MID (ram_mid.hpp): the latched shrink, applied by the command thread at a safe point.  `mid_decode`: at a
+    /// decode window's end - a solo request's (shed_low) or a lone decoding batch slot's round (ram_mid_at_round_end):
+    /// one step of a stepped shrink, skipped while a solo request is being halted; else idle, before the next line
+    /// is waited for (the whole rest at once; never while batch slots decode).  Command thread only (commands.cpp).
+    void apply_pending_ram_mid(bool mid_decode);
+    /// A batch round's end (batch_round.cpp): RAM_MID applied when the round ran one decoding slot alone.
+    void ram_mid_at_round_end(const std::vector<int>& act, bool any_reading);
+    RamMidLatch ram_mid_{};   ///< the reader thread latches, the command thread applies
     /// --trace-gap-ms: a judged window gap of REC.gap_ms or more requests a flight-recorder dump, at most once a
     /// minute (commands.cpp).  An excluded window (cold: expert loads) never dumps, the same ones on_window does
     /// not judge.  Safe from any thread that runs rounds.

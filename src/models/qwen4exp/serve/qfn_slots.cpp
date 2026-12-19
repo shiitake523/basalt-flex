@@ -342,8 +342,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     (void) cudaGetLastError();   // a non-sticky error an earlier call left (the encoder's) is its own, not this read's
     const int32_t* ids32 = r.tokens - r.pos;
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
-    apply_pending(true);
-    if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
+    if (!apply_pending(true) || !xq_drain()) { e = "an adaptive refill failed"; return 1; }
     if (!mrope_host.empty()) {   // a read from an earlier position drops the pictures at or past it
         std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
         const size_t had = imgs.size();

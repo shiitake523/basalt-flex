@@ -93,13 +93,58 @@ bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t
 
 /// A RAM region holding experts a shrunken VRAM cache gave up.  Its places live in the offset space after the
 /// complement and the top-up region: `[base, base + bytes)`.
+///
+/// A *dynamic* region (`dynamic`, P7-N2-3B: the `RAM <mib>` command between requests) is a 2 MiB-aligned
+/// `alloc_aligned` buffer registered with `cudaHostRegister(Portable | Mapped)` after its experts are read in.  Its
+/// ownership state says what it still holds, so an unregistration or a free is never done twice and nothing reads a
+/// region that is being given back:
+///   Live                  allocated, registered, experts read from it
+///   Draining              allocated, no expert's place in it any more (being given back): registered until its
+///                         unregistration, then (deferred free) waiting for the free worker
+///   StrandedRegistered    allocated, the unregistration failed (it may still be registered): never read, never freed
+///   StrandedUnregistered  allocated, unregistered, the free failed: never read
+///   Released              nothing held
+/// Only Live regions are in FileExpertSource::homes_ (the place lookups); a stranded one is kept apart until a retry
+/// gives it back, and its bytes are reported (they are still held).
+enum class DynState : uint8_t { Live, Draining, StrandedRegistered, StrandedUnregistered, Released };
+const char* dyn_state_name(DynState s);
 struct HomeRegion {
     uint64_t base = 0, bytes = 0;
     void* arena = nullptr;
     const uint8_t* device = nullptr;   ///< the mapped device alias when page-locked through the driver
     uint64_t locked = 0;               ///< bytes held in the working set (a malloc'd region)
     bool pinned = false;
+    bool dynamic = false;              ///< a RAM-command region (alloc_aligned + cudaHostRegister), see DynState
+    bool registered = false;           ///< dynamic: cudaHostRegister holds the pages now
+    uint64_t alloc_bytes = 0;          ///< dynamic: the allocation's size (bytes rounded up to 2 MiB)
+    DynState state = DynState::Live;
 };
+/// The host calls a dynamic region makes.  Tests replace them to inject failures (`set_dyn_host_ops`); nullptr
+/// restores the real ones (platform::alloc_aligned / free_aligned, cudaHostRegister(Portable | Mapped),
+/// cudaHostGetDevicePointer, cudaHostUnregister).
+struct DynHostOps {
+    void* (*alloc)(uint64_t bytes) = nullptr;                    ///< 2 MiB-aligned, or nullptr
+    bool (*free)(void* p) = nullptr;
+    bool (*host_register)(void* p, uint64_t bytes) = nullptr;
+    bool (*device_pointer)(void* p, const uint8_t** device) = nullptr;
+    bool (*host_unregister)(void* p) = nullptr;
+    /// Tests only: called on a region's bytes after its reads; false makes the read fail (nullptr: not called).
+    bool (*after_read)(const uint8_t* host, uint64_t bytes) = nullptr;
+};
+void set_dyn_host_ops(const DynHostOps* ops);
+/// The host calls in use now.
+const DynHostOps& ops();
+/// A new dynamic region of `bytes` (allocated, not registered, not yet in any lookup), or false.
+bool dyn_region_create(uint64_t bytes, HomeRegion& r);
+/// Registers a filled region and takes its device alias.  On failure the registration is undone; when that undo
+/// fails the region becomes StrandedRegistered.  The caller releases a region this refused (dyn_region_release).
+bool dyn_region_pin(HomeRegion& r, std::string& err);
+/// Gives a region no place points into back: unregister (when registered), then free.  Released on success,
+/// StrandedRegistered / StrandedUnregistered when a step fails (what failed is not tried twice in one call).
+/// `phase_ms` (optional, two values added to): the unregistration's and the free's time in ms.
+DynState dyn_region_release(HomeRegion& r, double* phase_ms = nullptr);
+/// Bytes a region in this state still holds (0 once Released).
+uint64_t dyn_region_held(const HomeRegion& r);
 /// The region holding the `bytes` at `off`, or -1.
 int home_region_find(const std::vector<HomeRegion>& regions, uint64_t off, uint64_t bytes);
 /// Whether any expert's place lies in the region.
@@ -364,9 +409,111 @@ public:
     /// Moves the experts still in homes into fresh regions and frees the old ones (net bytes freed; 0 when it would
     /// free less than a region or the RAM cannot take the copy).  Only with no exchange in flight.
     uint64_t homes_compact();
+    /// P7-N2-3D: frees the place of every expert in a VRAM home (not the RAM command's dynamic regions), in a slot or
+    /// not: they are read from the model file again; `homes_reclaim` then returns the regions.  The experts held on
+    /// no GPU go back to the SSD remainder.  Returns the experts released; 0 with an exchange or a take in flight, or
+    /// no model file mapped.  The same conditions as `home_release`.
+    size_t homes_release_vram();
     uint64_t homes_bytes() const;
     /// RAM above the reserve that a take leaves free (the engine's later allocations).
     void set_homes_reserve(uint64_t bytes) { homes_reserve_ = bytes; }
+    uint64_t homes_reserve() const { return homes_reserve_; }
+    /// Whether homes_take page-locks and registers its regions (they then count in the DXGI non-local usage).
+    bool homes_pinned() const { return complement_pinned_ || top_pinned_; }
+    /// Whether the model file is mapped, so an expert with no RAM copy is read from it (the SSD remainder's way).
+    bool file_mapped() const { return base_ != nullptr; }
+    /// The read-only model view, excluding the separate pinned arenas. The caller drains view readers first.
+    const void* mapped_expert_view() const { return base_; }
+
+    // ---- the dynamic RAM expert tier (P7-N2-3B, `--ram-elastic`): `RAM <mib>` between requests adds or gives back
+    // regions of at most `region_bytes` (default 256 MiB) of the experts no GPU holds, above the copy the load made.
+    // The copy the load made (complement + top-up) is fixed: a shrink stops there.  Main thread only, at a request
+    // boundary: no swap, home take, pool, keep-alive or read-ahead reader in flight (the engine drains them first).
+    void set_ram_elastic(bool on, uint64_t region_bytes = 256ull << 20) {
+        ram_elastic_ = on;
+        ram_elastic_region_bytes_ = region_bytes > 0 ? region_bytes : (256ull << 20);
+    }
+    bool ram_elastic() const { return ram_elastic_; }
+    /// P7-N2-3C: a shrink unregisters its regions at once (nothing reads them after) and hands the free to a worker
+    /// thread, so a decode boundary does not wait for the OS to take the pages back.  Until the worker freed a region
+    /// its bytes count as held (pending_free); a free that fails makes it StrandedUnregistered (counted, retried).
+    /// A growth first waits for the frees in flight.  Off: the free is done in the shrink, as in P7-N2-3B.
+    void set_ram_deferred_free(bool on);
+    bool ram_deferred_free() const { return ram_deferred_free_; }
+    /// Waits until the free worker has nothing queued or running (no-op without one).
+    void wait_free_idle();
+    /// Bytes handed to the free worker and not freed yet.
+    uint64_t pending_free_bytes() const;
+    /// The copy the load made: the complement and the top-up region (never given back by a shrink).
+    uint64_t fixed_resident_bytes() const { return complement_bytes_ + top_bytes_; }
+    /// The Live dynamic regions' bytes.
+    uint64_t dynamic_resident_bytes() const;
+    /// The bytes still held by regions whose give-back failed (StrandedRegistered / StrandedUnregistered).
+    uint64_t stranded_bytes() const;
+    int64_t stranded_regions() const { return (int64_t) stranded_.size(); }
+    /// fixed + every home region (dynamic and the VRAM cache's given-back homes): the experts held in RAM.
+    uint64_t elastic_resident_bytes() const { return fixed_resident_bytes() + homes_bytes(); }
+    /// Waits until the read-ahead worker has nothing queued or running (it reads the offsets).
+    void drain_advise();
+    struct RamStats {
+        uint64_t resident_bytes = 0;   ///< elastic_resident_bytes
+        uint64_t fixed_bytes = 0, dynamic_bytes = 0, vram_home_bytes = 0;
+        uint64_t stranded_bytes = 0;   ///< held but unusable (a failed give-back): counted in physical_bytes
+        uint64_t physical_bytes = 0;   ///< resident + stranded + Draining: what the process holds for experts in RAM
+        uint64_t max_bytes = 0;        ///< resident + what is on the SSD (every expert no GPU holds)
+        uint64_t pinned_bytes = 0, ssd_bytes = 0;
+        int64_t resident_experts = 0, dynamic_experts = 0, ssd_experts = 0;
+        int64_t regions = 0, stranded_regions = 0, changes = 0;
+        uint64_t released_total_bytes = 0, added_total_bytes = 0;
+        uint64_t pending_free_bytes = 0;     ///< deferred free: handed to the worker, not freed yet (in physical_bytes)
+        int64_t async_frees = 0;             ///< deferred free: regions the worker freed so far
+        double async_free_last_ms = 0, async_free_max_ms = 0;   ///< the worker's free time per region
+    };
+    RamStats ram_stats(const std::function<bool(int32_t, int32_t)>& on_gpu) const;
+    /// A stepped shrink's target now: `target`, but no more than `step` below `now` (a step of 0, or a target at or
+    /// above `now`, leaves it as asked).  The shrink gives back whole regions until it is at or below this.
+    static uint64_t ram_step_target(uint64_t now, uint64_t target, uint64_t step) {
+        if (step == 0 || target >= now || now - target <= step) return target;
+        return now - step;
+    }
+    struct RamAdjustResult {
+        std::string operation = "noop";   ///< "shrink", "expand" or "noop"
+        uint64_t requested_bytes = 0, before_bytes = 0, after_bytes = 0;
+        uint64_t released_bytes = 0, added_bytes = 0;
+        int64_t evicted_experts = 0, loaded_experts = 0, steps = 0;
+        bool clamped = false;             ///< stopped short of the request (floor, RAM, DXGI, or a failed step);
+                                          ///< not set for the remainder of less than one expert
+        std::string stop_reason;          ///< why an expansion stopped short / a step failed (empty: none)
+        int64_t failed_steps = 0, new_stranded = 0, retried_stranded = 0;
+        // time per phase, summed over the steps, and the slowest step (ms)
+        double alloc_ms = 0, read_ms = 0, register_ms = 0, unregister_ms = 0, free_ms = 0, step_max_ms = 0;
+        bool buffered_reads = false;      ///< a step's reads went through the OS file cache
+        bool deferred_free = false;       ///< the frees went to the worker (free_ms is then only the hand-over)
+        uint64_t free_queued_bytes = 0;   ///< what was handed to it
+    };
+    /// Gives back Live dynamic regions until elastic_resident_bytes() <= `target_bytes`, never below
+    /// fixed_resident_bytes() + the VRAM homes (clamped).  Coldest region first.  A region whose give-back fails is
+    /// kept apart as stranded and counted; its experts are already read from the SSD.  `max_release_bytes` (a step of
+    /// a stepped shrink; 0: none): stops before a region that would give back more than that in all, after at least
+    /// one region (a region is a little under the step size, so "down to now - step" would take a second one).
+    bool shrink_ram_experts(uint64_t target_bytes, const std::vector<float>* usage, RamAdjustResult& out,
+                            std::string& err, uint64_t max_release_bytes = 0);
+    /// Adds regions of the hottest experts no GPU or RAM holds (`on_gpu`) until `target_bytes`, one region per step
+    /// (`usage` and `rank`: per expert index, the current use and the profile's rank, either may be nullptr):
+    /// each step checks the RAM (platform::ram_budget above the homes reserve) and the DXGI non-local allowance of
+    /// this process (`dxgi_allowance`: bytes this process may still register, or nullptr when unknown) first, then
+    /// allocates, reads, registers and only then publishes the region's places.  A failed step is undone whole and
+    /// stops the expansion (the earlier steps stay); a failure of the first step is an error.
+    bool expand_ram_experts(uint64_t target_bytes, const std::vector<float>* usage,
+                            const std::vector<int32_t>* rank,
+                            const std::function<bool(int32_t, int32_t)>& on_gpu,
+                            const std::function<bool(uint64_t&)>& dxgi_allowance, RamAdjustResult& out,
+                            std::string& err);
+    /// Tries again to give back the stranded regions; the count given back.
+    int64_t retry_stranded();
+    /// Debug / tests: every invariant of the places (true when they hold; `why` names the first broken one):
+    /// a place points into the fixed copy or a Live region, the free places too, and the byte counts add up.
+    bool check_places(std::string& why) const;
     /// The shape of the file cache the experts left in the file read through: the top-up leaves its floor free.
     void set_file_cache(const FileCache& c) { file_cache_ = c; }
     /// Debug: whether `bytes` equal the expert's bytes in the model files.
@@ -400,6 +547,11 @@ public:
 private:
     struct AdviseWorker;
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
+    struct FreeWorker;
+    std::unique_ptr<FreeWorker> free_worker_;
+    bool ram_deferred_free_ = false;
+    /// The worker's failed frees into stranded_ (main thread).
+    void collect_free_failures();
     mutable std::once_flag advise_once_;
     const uint8_t* mapped_blob(int64_t layer, int64_t expert) const;
     /// The blob's bytes from the mapped file into `dst`.
@@ -430,6 +582,13 @@ private:
     bool top_pinned_ = false;
     std::vector<detail::HomeRegion> homes_;
     uint64_t homes_reserve_ = 0;
+    bool ram_elastic_ = false;
+    uint64_t ram_elastic_region_bytes_ = 256ull << 20;
+    std::vector<detail::HomeRegion> stranded_;   ///< dynamic regions whose give-back failed: never looked up
+    int64_t ram_changes_ = 0;
+    uint64_t ram_released_total_ = 0, ram_added_total_ = 0;
+    /// Gives back one region taken out of every lookup; false (and kept in stranded_) when that fails.
+    bool give_back_dynamic(detail::HomeRegion r, RamAdjustResult* out);
     FileCache file_cache_;
     bool exchange_live() const;   // a staged exchange's buffer is still read in place of a slot
     uint64_t homes_next_ = 0;   // the next region's base (0: none yet)

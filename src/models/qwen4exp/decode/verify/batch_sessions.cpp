@@ -206,6 +206,7 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
 
 bool Verifier::warm_graphs(std::string& err) {
     refresh_ar();
+    if (!capture_commit(err)) return false;
     for (int T = 1; T <= solo_max_t(); ++T)
         if (!capture(T, err)) return false;
     // the batch windows' graphs, one per row count, are captured by their first window (stage_batch), their room made

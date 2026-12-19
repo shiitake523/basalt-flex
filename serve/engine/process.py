@@ -28,7 +28,9 @@ Protocol (one line each):
     `more=1` on a BGEN: another request waits to be admitted, so the engine waits briefly for its lines before its next round.
   * solo in a slot (INFO solo_any_slot=1): `SGEN <slot> <max_new> [k=v ...] <ids>` (SGENI with embeddings) is a GEN on
     that slot's own state, answered like a GEN.
-  * `VRAM [mib]` -> `VRAM k=v ...`; `QUIT` ends the engine.
+  * `VRAM [mib]` -> `VRAM k=v ...`; `RAM [budget_mib]` -> `RAM status=ok k=v ...` (or `RAM status=error error=...`),
+    between requests: the RAM tier of the experts grown or shrunk to that size (bare: its figures); `QUIT` ends
+    the engine.
   * `TRACE` -> `TRACE path=<file>` with a flight recorder dump (`--trace-ring`), or `TRACE ERR <why>` (a dump
     is being written, the recorder is off, the dump did not finish).  At any time, also while a request decodes;
     one TRACE at a time, one that comes while a dump has not finished is dropped.  A long decode gap
@@ -59,7 +61,8 @@ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logpro
 from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, WakeBlocked, split_err
+from serve.engine.errors import (EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, StaleEngine,
+                                 WakeBlocked, split_err)
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import REPLY_KEY, PromptText, room_error
 from serve.util import vram
@@ -135,7 +138,7 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "ENC ", "VIDEO ") + CONSOLE_LINES
+                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "RAM ", "TRACE ", "ENC ", "VIDEO ") + CONSOLE_LINES
 
 
 def log_unparsed(line: str, log) -> None:
@@ -475,6 +478,9 @@ class ProcessEngine:
             self.admission = AdmissionQueue()           # requests waiting for a free slot
             self.prompt_lock = threading.Lock()         # one held prompt asked at a time: its answers come in order
             self.trace_lock = threading.Lock()          # one TRACE command at a time, across a restart
+            self.ram_mid_lock = threading.Lock()        # the RAM_MID tickets and their waiters, across restarts
+            self.ram_mid_seq = 0
+            self.ram_mid_waiters: dict = {}             # ticket -> (the engine process it went to, its queue)
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is
         self._yielded = None                            # (slot, tokens read) of a read that gave way
         self._ctl_erred = False                         # the control lines ended on an ERR
@@ -540,6 +546,9 @@ class ProcessEngine:
                             ct["restored_ms"] += float(facts.get("restored_ms") or 0.0)
                             self.conversation_totals = ct
                     continue
+                if line.startswith("RAM_MID "):             # a RAM_MID answer, for its caller; never a reply line
+                    self._route_ram_mid(proc, line)
+                    continue
                 if line.startswith("TRACE "):               # the flight recorder's answer; never a reply line
                     if self.proc is proc:
                         trace_q.put(line)
@@ -580,6 +589,7 @@ class ProcessEngine:
             lines.put(None)
             prompt_q.put(None)
             trace_q.put(None)
+            self._end_ram_mid(proc)
             for q in slot_q:
                 q.put(None)
 
@@ -777,10 +787,78 @@ class ProcessEngine:
                                      1000.0 * read / d["prompt_ms"] if d["prompt_ms"] > 0 else 0.0,
                                      1000.0 * gen / d["decode_ms"] if d["decode_ms"] > 0 else 0.0), flush=True)
 
-    def vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
+    def vram(self, reserve_mib: int | None, timeout: float = 120.0, evict: str | None = None,
+             margin_mib: int | None = None, homes_only: bool = False) -> dict:
         """Resize the expert cache to leave `reserve_mib` free (None: the starting reserve); returns the engine's
-        figures. Caller holds the service FIFO. ValueError carries the engine's refusal."""
-        return self._vram_command("VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}"), timeout)
+        figures. Caller holds the service FIFO. ValueError carries the engine's refusal. `evict` (auto, ram, lean, ssd) and
+        `margin_mib`: where the experts a shrink gives up go and what a move to RAM keeps free (P7-N2-3D).
+        `homes_only` (P7-N2-4): `VRAM homes` - no resize, the RAM homes a VRAM shrink took are handed back."""
+        if homes_only:
+            return self._vram_command("VRAM homes", timeout)
+        command = "VRAM" + ("" if reserve_mib is None else f" {int(reserve_mib)}")
+        if evict is not None:
+            command += f" evict={evict}"
+        if margin_mib is not None:
+            command += f" margin={int(margin_mib)}"
+        return self._vram_command(command, timeout)
+
+    @staticmethod
+    def parse_ram_line(line: str) -> dict:
+        """A `RAM k=v ...` line as a dict: whole numbers as int, decimals as float, the rest as text."""
+        out: dict = {}
+        for kv in line.strip().split()[1:]:
+            k, _, v = kv.partition("=")
+            if v.lstrip("-").isdigit():
+                out[k] = int(v)
+            else:
+                try:
+                    out[k] = float(v)
+                except ValueError:
+                    out[k] = v
+        return out
+
+    def ram(self, budget_mib: int | None, timeout: float = 300.0, shrink_only: bool = False,
+            *, reclaim_cache_mib: int = 0) -> dict:
+        """RAM [budget_mib] between requests: the RAM tier of the experts grown or shrunk to `budget_mib` (None: no
+        change, its figures now); returns the engine's figures. Caller holds the service FIFO. ValueError carries the
+        engine's refusal (nothing changed then, or the steps done before a failed one stay)."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        command = "RAM" + ("" if budget_mib is None else f" {int(budget_mib)}")
+        if reclaim_cache_mib:
+            command = f"RAM reclaim={int(reclaim_cache_mib)}"
+        if shrink_only and budget_mib is not None:
+            command += " shrink"                         # refused, nothing changed, when it would grow the tier
+        try:
+            self._send(command)
+        except EngineDied:
+            self._retire("the RAM command failed")
+            raise
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                self._retire("the RAM command timed out")
+                raise EngineDied("the engine did not answer the RAM command") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or "the engine refused the RAM command")
+            if line.startswith("RAM "):
+                out = self.parse_ram_line(line)
+                if out.get("status") != "ok":
+                    raise ValueError(str(out.get("error") or "the engine refused the RAM command").replace("_", " "))
+                if reclaim_cache_mib:
+                    return out
+                self.info.update({k: v for k, v in out.items() if k.startswith(("ram_", "dxgi_"))})
+                self.info["ram_experts_mib"] = out.get("ram_resident_mib", self.info.get("ram_experts_mib"))
+                self.info["ram"] = dict(out, at=round(time.time(), 3))
+                return out
+            if time.monotonic() > deadline:
+                self._retire("the RAM command timed out")
+                raise EngineDied("the engine did not answer the RAM command")
 
     def can_sleep(self) -> bool:
         return suspend.available()
@@ -858,11 +936,104 @@ class ProcessEngine:
                     k, _, v = kv.partition("=")
                     out[k] = int(v) if v.lstrip("-").isdigit() else v
                 self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
+                # P7-N2-4: an engine that adds the RAM tier's figures to its VRAM line keeps the status fresh
+                # (ram_vram_home_mib, ram_pending_free_mib, ram_stranded_mib, dxgi_*), as a RAM reply does
+                if "ram_resident_mib" in out:
+                    self.info.update({k: v for k, v in self.parse_ram_line(line).items()
+                                      if k.startswith(("ram_", "dxgi_")) and k != "ram_homes_mib"})
                 self.info["vram"] = out
                 return out
             if time.monotonic() > deadline:
                 self._retire(f"the {what} command timed out")
                 raise EngineDied(f"the engine did not answer the {what} command")
+
+    def engine_id(self) -> str | None:
+        """Which engine process runs now (`<pid>.<start number>`), None when none: a control meant for one process is
+        never applied to its successor (StaleEngine)."""
+        proc = getattr(self, "proc", None)
+        if proc is None or not self.alive():
+            return None
+        return f"{proc.pid}.{getattr(self, 'gen', 0)}"
+
+    def _route_ram_mid(self, proc, line: str) -> None:
+        out = self.parse_ram_line(line)
+        try:
+            ticket = int(out.get("id", -1))
+        except (TypeError, ValueError):
+            return
+        lock = getattr(self, "ram_mid_lock", None)
+        if lock is None:
+            return
+        with lock:
+            w = self.ram_mid_waiters.get(ticket)
+        if w is not None and w[0] is proc:              # an answer nobody waits for any more (timed out) is dropped
+            w[1].put(line)
+
+    def _end_ram_mid(self, proc) -> None:
+        lock = getattr(self, "ram_mid_lock", None)
+        if lock is None:
+            return
+        with lock:
+            ws = [w for w in self.ram_mid_waiters.values() if w[0] is proc]
+        for w in ws:
+            w[1].put(None)
+
+    def ram_mid(self, budget_mib: int, step_mib: int = 0, engine_id: str | None = None, timeout: float = 120.0,
+                on_step=None) -> dict:
+        """RAM_MID: shrink the RAM tier of the experts to `budget_mib` now - idle at once, or while a request decodes at
+        its next decode window end (`step_mib` > 0: at most that much per window end, the rest at the next ones; the
+        request decodes on between them). Asked any time, like TRACE: the line goes over stdin, the pump takes the
+        answers to this call by its ticket, so neither the service FIFO nor the control lines are waited for. Grows
+        nothing (the engine refuses a budget above the tier). `engine_id`: the process this was meant for; another one
+        running now is StaleEngine and nothing is sent. Returns the final figures with `steps` (the progress lines of a
+        stepped shrink) and `client_ms`; ValueError carries the engine's refusal, {"status": "superseded"} a newer ask
+        replacing this one; TimeoutError when no final answer came in time (the ask stays latched in the engine)."""
+        with self.slot_cv:
+            proc, gen, wlock = getattr(self, "proc", None), getattr(self, "gen", 0), self.wlock
+        if proc is None or not self.alive():
+            raise EngineDied("the engine is not running")
+        eid = f"{proc.pid}.{gen}"
+        if engine_id is not None and engine_id != eid:
+            raise StaleEngine(f"the RAM change was meant for engine {engine_id}; engine {eid} runs now (not applied)")
+        q: queue.Queue = queue.Queue()
+        with self.ram_mid_lock:
+            self.ram_mid_seq += 1
+            ticket = self.ram_mid_seq
+            self.ram_mid_waiters[ticket] = (proc, q)
+        t0 = time.perf_counter_ns()
+        steps: list[dict] = []
+        try:
+            words = f"RAM_MID {int(budget_mib)}" + (f" step={int(step_mib)}" if step_mib else "") + f" id={ticket}"
+            self._send(words, target=(proc, wlock))     # this process only: a successor never gets it
+            deadline = time.monotonic() + timeout
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError("the engine did not finish the RAM_MID shrink in time (it stays asked)")
+                try:
+                    line = q.get(timeout=left)
+                except queue.Empty:
+                    raise TimeoutError("the engine did not finish the RAM_MID shrink in time (it stays asked)") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                out = self.parse_ram_line(line)
+                out["client_ms"] = round((time.perf_counter_ns() - t0) / 1e6, 3)
+                status = out.get("status")
+                if status == "step":
+                    steps.append(out)
+                    if on_step is not None:
+                        on_step(out)
+                    continue
+                out["steps"] = steps
+                out["engine_id"] = eid
+                if status == "error":
+                    raise ValueError(str(out.get("error") or "the engine refused the RAM_MID shrink").replace("_", " "))
+                if status == "ok":
+                    self.info.update({k: v for k, v in out.items() if k.startswith(("ram_", "dxgi_"))})
+                return out
+        finally:
+            with self.ram_mid_lock:
+                self.ram_mid_waiters.pop(ticket, None)
 
     def trace(self, timeout: float = 15.0) -> dict:
         """TRACE: a flight recorder dump (--trace-ring), {"path": the file}. Asked any time, also while a request

@@ -51,8 +51,11 @@ int QfnEngine::init_slots() {
     // concur9_logit_hash: a hash of the head logits of every accepted row, on stderr
     logit_hash = basalt::core::exp_flag("concur9_logit_hash", 0) != 0;
     solo_rule_on_ = basalt::core::exp_flag("mtp_rule", 0) != 0;
+    solo_df_rule_on_ = df_on && basalt::core::exp_flag("df_rule", 0) != 0;
     solo_skip_on_ = solo_rule_on_ && basalt::core::exp_flag("mtp_skip", 0) != 0;
     solo_rule_.use_top1 = solo_rule_on_ && basalt::core::exp_flag("mtp_top1", 0) != 0;
+    if (solo_rule_on_ || solo_df_rule_on_) solo_rule_.fill(solo_rule_now_);
+    vram_reserve_now_ = o.vram_reserve_mib;
     // adaptive tier rounds in the batch windows (routing counts from every row of every slot)
     batch_adapt = adapt_fast && !drive.d.usage.empty();
     ba_win = ba_swaps = ba_rounds = ba_swaps_l = ba_rounds_l = ba_h_l = ba_m_l = ba_noplace = 0;
@@ -184,9 +187,16 @@ int QfnEngine::serve() {
         return 1;
     }
     if (o.diag_batch_check) return batch_check(started);
+    // P7-N2-4R-2A: the warms leave the start's reserve (and the margin) free; the trace follows the free memory through
+    // the start's last allocations (the reserve the cache was sized for against what is free when the first prompt comes)
+    basalt::prefill::Gemm::set_ple_warm_reserve(o.vram_reserve_mib, o.vram_reserve_mib);
+    basalt::prefill::Gemm::trace_free("serve_start");
     warm_solo_graphs();
+    basalt::prefill::Gemm::trace_free("after_solo_graphs");
     warm_batch_graphs();
+    basalt::prefill::Gemm::trace_free("after_batch_graphs");
     warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
+    basalt::prefill::Gemm::trace_free("after_prompt_path_warm");
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();
     return code;

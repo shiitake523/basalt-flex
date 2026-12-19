@@ -202,11 +202,12 @@ struct DraftRuleAdapt {
         return true;
     }
     /// The window (1 + up to n drafts) with the most expected tokens per ms.
-    static int window(const DraftRule& r, const float* probs, int n, int cap) {
+    static int window(const DraftRule& r, const float* probs, int n, int cap, bool calibrate_df = false) {
         double c = 1.0, e = 1.0, best = 1.0 / r.cost[1];
         int best_t = 1;
         for (int t = 2; t <= n + 1 && t <= cap && t <= kDraftRuleMax + 1; ++t) {
-            c *= draft_rule_chance(r.hist[t - 2], probs[t - 2]);
+            const float p = calibrate_df ? draft_cum_acc(DraftCumTable::Dflash2, probs[t - 2]) : probs[t - 2];
+            c *= draft_rule_chance(r.hist[t - 2], p);
             e += c;
             if (e / r.cost[t] > best) { best = e / r.cost[t]; best_t = t; }
         }

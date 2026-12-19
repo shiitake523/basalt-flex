@@ -2,6 +2,7 @@
 #include "basalt/platform/memory.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -19,6 +20,7 @@
 #include "basalt/platform/win.hpp"
 #include <dxgi1_4.h>
 #include <malloc.h>   // _aligned_malloc, _aligned_free, _heapmin
+#include <psapi.h>
 #else
 #include <fcntl.h>
 #include <malloc.h>   // malloc_trim
@@ -415,6 +417,20 @@ uint64_t ram_reserve() { return g_ram_reserve.load(); }
 
 void set_ram_reserve(uint64_t bytes) { g_ram_reserve = bytes; }
 
+bool commit_charge(uint64_t& avail, uint64_t& limit) {
+    avail = limit = 0;
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return false;
+    avail = (uint64_t) ms.ullAvailPageFile;
+    limit = (uint64_t) ms.ullTotalPageFile;
+    return limit > 0;
+#else
+    return false;
+#endif
+}
+
 uint64_t ram_budget(bool* known, bool pinned) {
     HostMemory m;
     const bool read = host_available_memory(m);
@@ -627,6 +643,7 @@ constexpr uint64_t kReclaimChunk = 256ull << 20;    // bytes given back per lock
 std::mutex g_reclaim_mu;                            // held per chunk, so a withdrawn view is not touched afterwards
 const void* g_reclaim_base = nullptr;
 uint64_t g_reclaim_bytes = 0;
+uint64_t g_reclaim_cursor = 0;
 
 // Gives the registered view back in chunks, releasing the lock between them so a withdrawal waits for one chunk.
 void reclaim_view_now() {
@@ -651,6 +668,7 @@ void ram_guard_reclaim_view(const void* base, uint64_t bytes) {
     std::lock_guard<std::mutex> lock(g_reclaim_mu);
     g_reclaim_base = bytes > 0 ? base : nullptr;
     g_reclaim_bytes = g_reclaim_base != nullptr ? bytes : 0;
+    g_reclaim_cursor = 0;
 #else
     (void) base, (void) bytes;   // MemAvailable already counts a view's pages
 #endif
@@ -660,6 +678,62 @@ void ram_guard_reclaim_now() {
 #if defined(_WIN32)
     reclaim_view_now();
 #endif
+}
+
+bool mapped_reclaim_supported() {
+#if defined(_WIN32)
+    return true;
+#else
+    return false;   // the file pages are already counted in MemAvailable
+#endif
+}
+
+MappedReclaim reclaim_mapped_pages(const void* registered_base, uint64_t target_bytes) {
+    MappedReclaim out;
+#if defined(_WIN32)
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(150);
+    std::unique_lock<std::mutex> lock(g_reclaim_mu, std::try_to_lock);
+    if (!lock || registered_base == nullptr || registered_base != g_reclaim_base) return out;
+    const uint64_t pg = system_page_size();
+    if (pg == 0) return out;
+    const auto base = reinterpret_cast<uintptr_t>(registered_base);
+    const uint64_t first = (pg - base % pg) % pg;
+    if (g_reclaim_bytes <= first) return out;
+    const uint64_t end = first + (g_reclaim_bytes - first) / pg * pg;
+    const uint64_t limit = std::min(target_bytes, uint64_t{4} << 30) / pg * pg;
+    const uint64_t scan_limit = std::min(end - first, uint64_t{8} << 30);
+    uint64_t off = std::max(g_reclaim_cursor, first);
+    std::array<PSAPI_WORKING_SET_EX_INFORMATION, 4096> pages{};
+    while (out.offered_bytes < limit && out.scanned_bytes < scan_limit && Clock::now() < deadline) {
+        if (off == end) off = first;
+        const uint64_t n = std::min({uint64_t(pages.size()), (end - off) / pg,
+                                     (scan_limit - out.scanned_bytes) / pg});
+        for (uint64_t i = 0; i < n; ++i) pages[i].VirtualAddress = reinterpret_cast<void*>(base + off + i * pg);
+        const DWORD cb = static_cast<DWORD>(n * sizeof(pages[0]));
+        if (!QueryWorkingSetEx(GetCurrentProcess(), pages.data(), cb)) break;
+        auto eligible = [&](uint64_t i) {
+            const auto& page = pages[i].VirtualAttributes;
+            return page.Valid && !page.Locked;
+        };
+        uint64_t i = 0;
+        while (i < n && out.offered_bytes < limit && Clock::now() < deadline) {
+            if (!eligible(i)) { ++i; continue; }
+            const uint64_t begin = i;
+            const uint64_t room = (limit - out.offered_bytes) / pg;
+            do { ++i; } while (i < n && i - begin < room && eligible(i));
+            const uint64_t bytes = (i - begin) * pg;
+            if (drop_mapped_view(registered_base, g_reclaim_bytes, off + begin * pg, bytes)) out.offered_bytes += bytes;
+        }
+        off += i * pg;
+        out.scanned_bytes += i * pg;
+    }
+    g_reclaim_cursor = off;
+#else
+    (void) registered_base;
+    (void) target_bytes;
+#endif
+    return out;
 }
 
 void start_ram_guard(uint64_t floor_bytes) {
@@ -1347,6 +1421,35 @@ bool pin_budget(uint64_t& limit, std::string& why, const char* luid, uint32_t no
     return found;
 }
 
+bool nonlocal_memory(uint64_t& budget, uint64_t& usage, const char* luid, uint32_t node_mask) {
+    budget = usage = 0;
+    if (!luid || !node_mask) return false;
+    IDXGIFactory1* factory = nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void**) &factory))) return false;
+    bool found = false;
+    for (UINT i = 0; !found; ++i) {
+        IDXGIAdapter1* adapter = nullptr;
+        if (factory->EnumAdapters1(i, &adapter) != S_OK) break;
+        DXGI_ADAPTER_DESC1 desc{};
+        IDXGIAdapter3* a3 = nullptr;
+        if (SUCCEEDED(adapter->GetDesc1(&desc)) && std::memcmp(&desc.AdapterLuid, luid, 8) == 0 &&
+            SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter3), (void**) &a3))) {
+            for (UINT node = 0; node < 32; ++node) {
+                if (!(node_mask & (uint32_t(1) << node))) continue;
+                DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+                if (FAILED(a3->QueryVideoMemoryInfo(node, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &info)) || info.Budget == 0)
+                    continue;
+                if (!found || info.Budget < budget) { budget = info.Budget; usage = info.CurrentUsage; }
+                found = true;
+            }
+            a3->Release();
+        }
+        adapter->Release();
+    }
+    factory->Release();
+    return found;
+}
+
 #else
 #ifndef MAP_HUGE_2MB
 #define MAP_HUGE_2MB (21 << 26)
@@ -1584,6 +1687,7 @@ void free_region(void* p, uint64_t bytes) {
 }
 
 bool pin_budget(uint64_t&, std::string&, const char*, uint32_t, bool) { return false; }   // no OS-side budget below the driver's own limit
+bool nonlocal_memory(uint64_t& budget, uint64_t& usage, const char*, uint32_t) { budget = usage = 0; return false; }
 #endif
 
 void* alloc_region(uint64_t bytes, RegionBacking& got, std::string& note, const std::string& shared_file,

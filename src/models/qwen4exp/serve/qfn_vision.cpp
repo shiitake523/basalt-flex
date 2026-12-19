@@ -178,8 +178,7 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     if (vis_attached_tokens > 0) vis_detach();
     ba_join();
     if (!ver.wait_commit(e)) return false;
-    apply_pending(true);
-    if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
+    if (!apply_pending(true) || !xq_drain()) { e = "an adaptive swap failed"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     PfPart& p = pf_parts[0];
     if (!p.lent.empty()) { e = "a prompt's loan is still out"; return false; }

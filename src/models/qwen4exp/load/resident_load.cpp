@@ -64,6 +64,9 @@ int resident_load(Context& context) {
         // host buffer the engine takes later is allocated or held by now, so the copy takes what is above that, less
         // the driver's tracking of its own pages.
         src.set_file_cache(*context.file_cache);
+        // the RAM command's dynamic regions come after the load's copy (they start empty)
+        src.set_ram_elastic(true, (uint64_t) std::max<int64_t>(16, o.ram_elastic_region_mib) << 20);
+        src.set_ram_deferred_free(!o.ram_sync_free);
         {
             const uint64_t gpu_held = std::min(expert_total_bytes, cache_fill_bytes + peer_only_bytes);
             const uint64_t complement = expert_total_bytes - gpu_held;

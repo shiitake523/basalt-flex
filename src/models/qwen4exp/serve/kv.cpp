@@ -22,7 +22,7 @@ int64_t QfnEngine::kv_ceiling() {
     if (kv_floor <= 0) return -1;
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    int64_t spare = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
+    int64_t spare = std::max<int64_t>(0, (int64_t) free_b - (active_vram_reserve_mib() << 20) - pool_headroom());
     if (xcache.segmented()) {
         const int64_t gran = (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         spare += gran * basalt::program::kv_cache_spare_granules(
@@ -114,9 +114,9 @@ bool QfnEngine::move_routed_below(int64_t first, const char* why, std::string& e
 }
 
 bool QfnEngine::kv_drain(std::string& e) {
+    ba_join();
     if (!ver.wait_commit(e)) return false;
-    apply_pending(true);
-    if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
+    if (!apply_pending(true) || !xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "elastic KV: a prompt's loan is still out"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -128,44 +128,65 @@ bool QfnEngine::kv_drain(std::string& e) {
 
 // maps the cache's tail again as far as the free VRAM above the reserve allows, and refills the slots it gets
 // back: each with the expert it held, or (when that one is resident again, or has no RAM copy any more) the
-// layer's most-routed expert that no GPU holds and RAM does
+// layer's most-routed expert that no GPU holds and RAM (or mapped model file) does
 bool QfnEngine::cache_regrow(std::string& e) {
     if (!xcache.segmented() || xcache.mapped_bytes() >= xcache.full_bytes()) return true;
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    const int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom();   // (the graphs' room stays free)
+    const int64_t room = (int64_t) free_b - (active_vram_reserve_mib() << 20) - pool_headroom();   // (the graphs' room stays free)
     if (room <= 0) return true;
     std::string gerr;
     (void) xcache.grow(xcache.mapped_bytes() + room, gerr);   // what it could not map stays with the driver
     const int64_t live = xcache.slots();
-    auto usable = [&](int64_t j) {
+    auto usable = [&](int64_t j, bool allow_file) {
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;
-        return host_res[(size_t) j] < 0 && (!src.complement_ready() || src.has_resident(l, ex)) &&
-               !(peer.valid() && peer.has(l, ex));
+        const bool in_src = !src.complement_ready() || src.has_resident(l, ex) || (allow_file && src.file_mapped());
+        return host_res[(size_t) j] < 0 && in_src && !(peer.valid() && peer.has(l, ex));
     };
+    struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; int32_t layer, ex; bool file; };
+    std::vector<Fill> fills;
     std::vector<std::pair<int32_t, int32_t>> keep_out;
     std::string ferr;
     for (const auto& [i, slot] : vram_evicted) {
         if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
         const int64_t layer = i / g.n_expert;
-        int64_t pick = usable(i) ? i : -1;
+        int64_t pick = usable(i, true) ? i : -1;
         if (pick < 0) {
-            float best = -1.0f;
-            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                const int64_t j = layer * g.n_expert + ex;
-                if (!usable(j)) continue;
-                const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) j];
-                if (u > best) { best = u; pick = j; }
+            for (int pass = 0; pass < 2 && pick < 0; ++pass) {
+                const bool allow_file = pass == 1;
+                if (allow_file && !src.file_mapped()) break;
+                float best = -1.0f;
+                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                    const int64_t j = layer * g.n_expert + ex;
+                    if (!usable(j, allow_file)) continue;
+                    const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) j];
+                    if (u > best) { best = u; pick = j; }
+                }
             }
         }
         if (pick < 0) continue;
-        const uint8_t* b = srcp->blob(layer, pick % g.n_expert);
-        if (b == nullptr || !xcache.fill_slot_queued(slot, b, ferr,
-                (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer))) {
+        const int64_t ex = pick % g.n_expert;
+        const uint8_t* b = srcp->blob(layer, ex);
+        if (b == nullptr) {
+            e = "elastic KV: refilling the cache failed: expert has no host copy";
+            return false;
+        }
+        const bool file = src.complement_ready() && !src.has_resident(layer, ex);
+        fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
+                         (int32_t) layer, (int32_t) ex, file});
+        host_res[(size_t) pick] = slot;
+    }
+    {
+        std::vector<std::pair<int32_t, int32_t>> ahead;
+        for (const Fill& f : fills)
+            if (f.file) ahead.emplace_back(f.layer, f.ex);
+        if (!ahead.empty()) (void) srcp->advise_pairs(ahead.data(), (int64_t) ahead.size());
+    }
+    for (const Fill& f : fills) {
+        if (!xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes)) {
             e = "elastic KV: refilling the cache failed: " + ferr;
             return false;
         }
-        host_res[(size_t) pick] = slot;
     }
     vram_evicted.swap(keep_out);
     if (!xcache.sync_queued(ferr)) { e = "elastic KV: " + ferr; return false; }
@@ -279,7 +300,7 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     // a pool of slots needs window graphs (up to a few row counts at once) beyond the reserve: a slot is admitted only with
     // room left for them, so the requests past what memory admits wait instead of starving the windows
     const int64_t headroom = pool_headroom();
-    const int64_t reserve_b = ((int64_t) o.vram_reserve_mib << 20) + headroom;
+    const int64_t reserve_b = (active_vram_reserve_mib() << 20) + headroom;
     auto read_room = [&] {
         size_t free_b = 0, total_b = 0;
         basalt::core::gpu_mem_info(&free_b, &total_b);
@@ -446,7 +467,7 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e, const char* what, con
         e = std::string(what) + ": the free VRAM query failed (" + cudaGetErrorString(me) + ")";
         return false;
     }
-    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
+    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - (active_vram_reserve_mib() << 20));
     const int64_t add = (int64_t) bytes;
     if (add <= room || !xcache.segmented()) return true;
     // a slot's own allocation waits beside slots that keep every expert resident, as its KV grow does (kv_fit)
@@ -499,7 +520,7 @@ bool QfnEngine::kv_release(basalt::core::SessionState& s, int64_t cells, std::st
     if (kv_floor <= 0) return true;
     // a slot past the first gives everything back, its state too, when its conversation leaves; a pool slot keeps what it
     // holds, the solo session at least its base
-    cells = to_zero ? 0 : std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);
+    cells = to_zero ? 0 : std::min<int64_t>(o.batch > 1 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);
     if (basalt::core::session_kv_bytes_for(s, basalt::core::session_kv_cells(s)) <=
         basalt::core::session_kv_bytes_for(s, cells)) return true;
     const auto t0 = Clock::now();

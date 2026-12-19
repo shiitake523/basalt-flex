@@ -29,28 +29,101 @@
 
 namespace basalt::core {
 
-bool Verifier::tile_layer(int64_t l) const {
-    if (!ar_on() || g_ == nullptr || g_->dense() || l < 0) return false;
+int Verifier::tile_type(int64_t l) const {
+    if (g_ == nullptr || g_->dense() || l < 0) return 0;
+    const bool alone = peer_ == nullptr && xpeers_.empty() && lb_ == 0 && (le_ < 0 || le_ == g_->n_layers) &&
+                       basalt::core::exp_flag("nvfp4_tc_mix", 1) != 0;
+    if (!(ar_on() || alone)) return 0;
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
+    if (!lay.native || (size_t) l >= lay.fmt.size()) return 0;
     const auto& f = lay.fmt[(size_t) l];
     const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-    return f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.n_embd == 2048 && f.n_ff == 512 &&
-           L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16;
+    const bool ok = f.gu_type == 40 && f.up_type == 40 && f.d_type == 40 && f.n_embd == 2048 && f.n_ff == 512 &&
+                    L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16;
+    return ok ? 40 : 0;
 }
 using namespace verify_detail;
 
+namespace {
+
+struct StagedModel {
+    double pool_gbps = 45.0;      // kPoolBytesPerUs = 45e3 B/us
+    double pool_fix_us = 15.0;    // kPoolFixUs
+    double stage_fix_us = 35.0;   // kStageFixUs
+    double link_gbps = 18.0;      // effective link_gbps (probe/measured or --exp stage_link_gbps)
+    int stage_min_override = 0;   // 0 = disabled; 1..kDmCap = experimental minimum miss threshold
+    bool custom = false;
+};
+
+StagedModel resolve_staged_model(double link_gbps) {
+    StagedModel m;
+    const auto& exp = basalt::core::diagnostics().exp;
+    auto read_pos = [&](const char* name, double& dst, double hi) {
+        const auto it = exp.find(name);
+        if (it == exp.end()) return;
+        const double v = it->second;
+        if (std::isfinite(v) && v > 0.0 && v <= hi) {
+            dst = v;
+            m.custom = true;
+        } else {
+            basalt::log::warn("basalt verify", "ignoring invalid --exp %s=%g (keeping %.2f)", name, v, dst);
+        }
+    };
+    auto read_nonneg = [&](const char* name, double& dst, double hi) {
+        const auto it = exp.find(name);
+        if (it == exp.end()) return;
+        const double v = it->second;
+        if (std::isfinite(v) && v >= 0.0 && v <= hi) {
+            dst = v;
+            m.custom = true;
+        } else {
+            basalt::log::warn("basalt verify", "ignoring invalid --exp %s=%g (keeping %.2f)", name, v, dst);
+        }
+    };
+    m.link_gbps = (std::isfinite(link_gbps) && link_gbps > 0.0) ? link_gbps : basalt::kernels::kStagedLinkGBps;
+    read_pos("stage_pool_gbps", m.pool_gbps, 1e4);
+    read_nonneg("stage_pool_fix_us", m.pool_fix_us, 1e5);
+    read_nonneg("stage_fix_us", m.stage_fix_us, 1e5);
+    read_pos("stage_link_gbps", m.link_gbps, 1e4);
+    const auto it_min = exp.find("stage_min");
+    if (it_min != exp.end()) {
+        const double v = it_min->second;
+        if (std::isfinite(v) && v >= 1.0 && v <= (double) basalt::kernels::kDmCap && std::floor(v) == v) {
+            m.stage_min_override = (int) v;
+            m.custom = true;
+        } else {
+            basalt::log::warn("basalt verify", "ignoring invalid --exp stage_min=%g", v);
+        }
+    }
+    return m;
+}
+
+}  // namespace
+
+int Verifier::staged_min_misses(const std::vector<int32_t>& kt) {
+    int smin = 1;
+    const int cap = std::min<int>((int) kt.size() - 1, basalt::kernels::kDmCap);
+    while (smin < cap && kt[(size_t) smin] == 0) ++smin;
+    return smin;
+}
+
 // How many of a layer's m missed experts go over the bus (the rest to the pool) so that both finish together, for each m: the pool
-// at 45 GB/s with a fixed start, the copies at the link's rate (`link_gbps`: measured while windows run, seeded from the probe)
+// at `pool_gbps` (default 45 GB/s) with a fixed start, the copies at the link's rate (`link_gbps`: measured while windows run, seeded from the probe)
 std::vector<int32_t> Verifier::staged_table(int64_t blob, int stage_slots, double link_gbps) {
-    constexpr double kPoolBytesPerUs = 45e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
-    const double cpu_us = (double) blob / kPoolBytesPerUs, link_us = (double) blob / (link_gbps * 1e3);
     std::vector<int32_t> kt((size_t) basalt::kernels::kDmCap + 1, 0);
+    if (blob <= 0 || stage_slots <= 0) return kt;
+    const StagedModel cfg = resolve_staged_model(link_gbps);
+    const double cpu_us = (double) blob / (cfg.pool_gbps * 1e3);
+    const double link_us = (double) blob / (cfg.link_gbps * 1e3);
     for (int m = 1; m <= basalt::kernels::kDmCap; ++m) {
-        double best = kPoolFixUs + m * cpu_us;
-        for (int k = 1; k <= std::min(m, stage_slots); ++k) {
-            const double t = std::max(kPoolFixUs + (m - k) * cpu_us, kStageFixUs + k * link_us);
+        double best = cfg.pool_fix_us + m * cpu_us;
+        const int cap_k = std::min(m, stage_slots);
+        for (int k = 1; k <= cap_k; ++k) {
+            const double t = std::max(cfg.pool_fix_us + (m - k) * cpu_us, cfg.stage_fix_us + k * link_us);
             if (t < best) { best = t; kt[(size_t) m] = k; }
+        }
+        if (cfg.stage_min_override > 0 && m >= cfg.stage_min_override && kt[(size_t) m] == 0 && cap_k >= 1) {
+            kt[(size_t) m] = 1;
         }
     }
     return kt;
@@ -62,8 +135,16 @@ void Verifier::set_staged_link(double gbps) {
     DecMoe* d = dm_;
     if (d == nullptr || d->stage_k == nullptr || d->stage_blob <= 0) return;
     const std::vector<int32_t> kt = staged_table(d->stage_blob, d->stage_slots, gbps);
+    d->stage_min = staged_min_misses(kt);
     const OnDevice on_device(device_);
     (void) basalt::core::device_copy(d->stage_k, kt.data(), kt.size() * 4, cudaMemcpyHostToDevice);
+    const StagedModel cfg = resolve_staged_model(gbps);
+    basalt::log::info("basalt verify",
+                      "staged_table updated: link=%.1f GB/s, pool=%.1f GB/s (fix=%.1f us), stage_fix=%.1f us, "
+                      "stage_slots=%d, stage_min=%d, stage_k[1..8]=[%d,%d,%d,%d,%d,%d,%d,%d]%s",
+                      cfg.link_gbps, cfg.pool_gbps, cfg.pool_fix_us, cfg.stage_fix_us, d->stage_slots, d->stage_min,
+                      kt[1], kt[2], kt[3], kt[4], kt[5], kt[6], kt[7], kt[8],
+                      cfg.custom ? " (exp)" : "");
 }
 
 // The staged copies of the last batch window, in ns: [layer * 2] the copy's start and [layer * 2 + 1] its end (0: none this window)
@@ -281,8 +362,15 @@ bool Verifier::dm_init(std::string& err) {
         d->stage_gen = warm_src_->places_generation() + 1;   // read at the first batch window
         d->stage_stride = stride;
         d->stage_blocks = 8;
-        d->stage_min = 1;
-        while (d->stage_min < kDmCap && kt[(size_t) d->stage_min] == 0) ++d->stage_min;
+        d->stage_min = staged_min_misses(kt);
+        const StagedModel init_cfg = resolve_staged_model(link_gbps_);
+        basalt::log::info("basalt verify",
+                          "staged_table init: link=%.1f GB/s, pool=%.1f GB/s (fix=%.1f us), stage_fix=%.1f us, "
+                          "stage_slots=%d, stage_min=%d, stage_k[1..8]=[%d,%d,%d,%d,%d,%d,%d,%d]%s",
+                          init_cfg.link_gbps, init_cfg.pool_gbps, init_cfg.pool_fix_us, init_cfg.stage_fix_us,
+                          d->stage_slots, d->stage_min,
+                          kt[1], kt[2], kt[3], kt[4], kt[5], kt[6], kt[7], kt[8],
+                          init_cfg.custom ? " (exp)" : "");
     }
     std::string served;
     if (d->pdev >= 0) {

@@ -288,7 +288,8 @@ Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSession::own_window(const float* chance, int n) const {
     const int cap = e_.df_on ? e_.S : e_.S_mtp;
-    if (solo_now() && e_.solo_rule_on_ && !e_.df_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
+    if (solo_now() && (e_.solo_df_rule_on_ || (e_.solo_rule_on_ && !e_.df_on)))
+        return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap, e_.df_on);
     int T = 1;
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
     while (T < cap && T - 1 < n && cum.keep(chance, T - 1)) ++T;
@@ -434,6 +435,19 @@ Result QfnSession::set_low_memory(bool low, int64_t& expert_slots) {
 Result QfnSession::set_vram_reserve(int64_t mib, int64_t& expert_slots) {
     std::string err;
     if (!e_.vram_reserve(mib, expert_slots, err)) return {Status::Error, err};
+    return {};
+}
+
+Result QfnSession::set_vram_change(const basalt::model::VramChange& c, int64_t& expert_slots, std::string& reply) {
+    std::string err;
+    if (!e_.vram_change(c, expert_slots, err, reply)) return {Status::Error, err};
+    return {};
+}
+
+Result QfnSession::set_ram_budget(const basalt::model::RamChange& c, std::string& reply) {
+    std::string err;
+    if (!e_.ram_command(c.budget_mib, reply, err, c.step_mib, c.shrink_only, c.reclaim_cache_mib))
+        return {Status::Error, err};
     return {};
 }
 

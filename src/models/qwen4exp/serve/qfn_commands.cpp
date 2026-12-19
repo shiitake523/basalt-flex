@@ -135,7 +135,15 @@ bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
     return ok;
 }
 
+bool QfnEngine::vram_change(const basalt::model::VramChange& c, int64_t& slots_now, std::string& e, std::string& reply) {
+    const bool ok = vram_command(c.reserve_mib < 0 ? std::string("VRAM") : "VRAM " + std::to_string(c.reserve_mib), e,
+                                 false, &reply, &c);
+    slots_now = gpu_slots();
+    return ok;
+}
+
 QfnEngine::~QfnEngine() {
+    basalt::prefill::Gemm::stop_ple_warms();   // P7-N2-4R-2A: no warm outlives the engine
     ba_join();
     {
         const basalt::core::OnDevice on0(0);
@@ -177,6 +185,7 @@ QfnEngine::~QfnEngine() {
 }
 
 void QfnEngine::at_exit() {
+    basalt::prefill::Gemm::stop_ple_warms();
     ba_join();
     apply_pending(true);
     (void) xq_drain();
@@ -218,7 +227,14 @@ std::string QfnEngine::info_words() {
                   // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read
                   (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0)
                                              : basalt::kernels::cpu::expert_layout().total) >> 20));
-    return line;
+    return std::string(line) + ram_words() + " " + basalt::prefill::Gemm::ple_warm_info();
+}
+
+// P7-N2-4R-2A: the prompt path's transient memory (warm_gate.hpp) as an INFO line the server keeps for /v1/status
+void QfnEngine::pf_note() {
+    std::printf("INFO %s\n", basalt::prefill::Gemm::ple_warm_info().c_str());
+    std::fflush(stdout);
+    basalt::prefill::Gemm::exit_if_ple_warm_fatal("serve");   // after the words (pf_warm_fatal) are out
 }
 
 // The engine's start: what loaded stays where it is; the verifier, the prompt path, the tiers and the slots' sessions are made

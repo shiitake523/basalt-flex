@@ -154,6 +154,14 @@ bool exchange_cache_complement(std::vector<uint64_t>& offsets, size_t in, size_t
 }
 
 int home_region_find(const std::vector<HomeRegion>& regions, uint64_t off, uint64_t bytes) {
+    if (regions.size() >= 8) {
+        // regions are appended at increasing bases and removed in place, so the vector stays sorted by base
+        auto it = std::upper_bound(regions.begin(), regions.end(), off,
+                                   [](uint64_t x, const HomeRegion& r) { return x < r.base; });
+        if (it == regions.begin()) return -1;
+        --it;
+        return off - it->base <= it->bytes && bytes <= it->bytes - (off - it->base) ? (int) (it - regions.begin()) : -1;
+    }
     for (size_t i = 0; i < regions.size(); ++i) {
         const HomeRegion& r = regions[i];
         if (off >= r.base && off - r.base <= r.bytes && bytes <= r.bytes - (off - r.base)) return (int) i;
@@ -165,6 +173,114 @@ bool home_region_used(const HomeRegion& r, const std::vector<uint64_t>& offsets)
     for (const uint64_t o : offsets)
         if (o != kNoCacheComplement && o >= r.base && o - r.base < r.bytes) return true;
     return false;
+}
+
+const char* dyn_state_name(DynState s) {
+    switch (s) {
+        case DynState::Live: return "live";
+        case DynState::Draining: return "draining";
+        case DynState::StrandedRegistered: return "stranded_registered";
+        case DynState::StrandedUnregistered: return "stranded_unregistered";
+        case DynState::Released: return "released";
+    }
+    return "?";
+}
+
+namespace {
+
+constexpr uint64_t kDynAlign = 2ull << 20;   // the P7-N2-3A choice: 2 MiB-aligned alloc_aligned + cudaHostRegister
+
+void* real_alloc(uint64_t bytes) { return basalt::platform::alloc_aligned((size_t) bytes, (size_t) kDynAlign); }
+bool real_free(void* p) { basalt::platform::free_aligned(p); return true; }
+bool real_register(void* p, uint64_t bytes) {
+    const bool ok = cudaHostRegister(p, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess;
+    if (!ok) (void) cudaGetLastError();
+    return ok;
+}
+bool real_device_pointer(void* p, const uint8_t** device) {
+    void* alias = nullptr;
+    const bool ok = cudaHostGetDevicePointer(&alias, p, 0) == cudaSuccess && alias != nullptr;
+    if (!ok) (void) cudaGetLastError();
+    *device = ok ? (const uint8_t*) alias : nullptr;
+    return ok;
+}
+bool real_unregister(void* p) {
+    const bool ok = cudaHostUnregister(p) == cudaSuccess;
+    if (!ok) (void) cudaGetLastError();
+    return ok;
+}
+
+const DynHostOps kRealOps{real_alloc, real_free, real_register, real_device_pointer, real_unregister, nullptr};
+std::atomic<const DynHostOps*> g_dyn_ops{&kRealOps};
+}  // namespace
+
+const DynHostOps& ops() { return *g_dyn_ops.load(std::memory_order_acquire); }
+
+void set_dyn_host_ops(const DynHostOps* o) { g_dyn_ops.store(o != nullptr ? o : &kRealOps, std::memory_order_release); }
+
+bool dyn_region_create(uint64_t bytes, HomeRegion& r) {
+    r = HomeRegion{};
+    if (bytes == 0) return false;
+    const uint64_t padded = (bytes + kDynAlign - 1) / kDynAlign * kDynAlign;
+    void* p = ops().alloc(padded);
+    if (p == nullptr) return false;
+    r.bytes = bytes;
+    r.alloc_bytes = padded;
+    r.arena = p;
+    r.dynamic = true;
+    r.state = DynState::Draining;   // allocated, not referenced by any place yet: Live once published
+    return true;
+}
+
+bool dyn_region_pin(HomeRegion& r, std::string& err) {
+    if (!r.dynamic || r.arena == nullptr || r.registered) { err = "not an unregistered dynamic region"; return false; }
+    if (!ops().host_register(r.arena, r.alloc_bytes)) { err = "cudaHostRegister refused"; return false; }
+    r.registered = true;
+    const uint8_t* device = nullptr;
+    if (!ops().device_pointer(r.arena, &device)) {
+        err = "cudaHostGetDevicePointer failed after the registration";
+        if (ops().host_unregister(r.arena)) r.registered = false;
+        else r.state = DynState::StrandedRegistered;
+        return false;
+    }
+    r.device = device;
+    r.pinned = true;
+    return true;
+}
+
+DynState dyn_region_release(HomeRegion& r, double* phase_ms) {
+    using Ms = std::chrono::duration<double, std::milli>;
+    if (!r.dynamic || r.arena == nullptr || r.state == DynState::Released) {
+        r.state = DynState::Released;
+        return r.state;
+    }
+    r.device = nullptr;   // nothing reads it any more
+    r.pinned = false;
+    if (r.registered) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const bool ok = ops().host_unregister(r.arena);
+        if (phase_ms != nullptr) phase_ms[0] += Ms(std::chrono::steady_clock::now() - t0).count();
+        if (!ok) {
+            r.state = DynState::StrandedRegistered;   // never free memory that may still be registered
+            return r.state;
+        }
+        r.registered = false;
+    }
+    const auto t1 = std::chrono::steady_clock::now();
+    const bool freed = ops().free(r.arena);
+    if (phase_ms != nullptr) phase_ms[1] += Ms(std::chrono::steady_clock::now() - t1).count();
+    if (!freed) {
+        r.state = DynState::StrandedUnregistered;
+        return r.state;
+    }
+    r.arena = nullptr;
+    r.state = DynState::Released;
+    return r.state;
+}
+
+uint64_t dyn_region_held(const HomeRegion& r) {
+    if (r.state == DynState::Released || r.arena == nullptr) return 0;
+    return r.dynamic ? r.alloc_bytes : r.bytes;
 }
 
 }  // namespace detail
@@ -183,8 +299,108 @@ bool available_memory_bytes(uint64_t& bytes, bool pinned) {
 
 // ================================ THE FILE-BACKED SOURCE ================================
 
+// P7-N2-3C: the deferred free of unregistered dynamic regions (set_ram_deferred_free).  The regions it gets are in no
+// lookup and no longer registered: nothing reads them; only their pages go back to the OS here.
+struct FileExpertSource::FreeWorker {
+    std::mutex mu;
+    std::condition_variable cv, idle_cv;
+    std::vector<detail::HomeRegion> q, failed;
+    bool busy = false, stop = false;
+    uint64_t pending = 0;
+    int64_t freed = 0;
+    double last_ms = 0, max_ms = 0;
+    std::thread th;
+    FreeWorker() : th([this] { run(); }) {}
+    ~FreeWorker() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv.notify_all();
+        th.join();   // what is queued is freed first
+    }
+    void push(const detail::HomeRegion& r) {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            q.push_back(r);
+            pending += r.alloc_bytes;
+        }
+        cv.notify_one();
+    }
+    void wait_idle() {
+        std::unique_lock<std::mutex> lk(mu);
+        idle_cv.wait(lk, [&] { return q.empty() && !busy; });
+    }
+    void run() {
+        for (;;) {
+            detail::HomeRegion r;
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return stop || !q.empty(); });
+                if (q.empty()) return;
+                r = q.front();
+                q.erase(q.begin());
+                busy = true;
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = detail::ops().free(r.arena);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                busy = false;
+                pending -= r.alloc_bytes;
+                last_ms = ms;
+                max_ms = std::max(max_ms, ms);
+                if (ok) {
+                    r.arena = nullptr;
+                    r.state = detail::DynState::Released;
+                    ++freed;
+                } else {
+                    r.state = detail::DynState::StrandedUnregistered;   // unregistered, still allocated: counted
+                    failed.push_back(r);
+                }
+            }
+            idle_cv.notify_all();
+        }
+    }
+};
+
 FileExpertSource::FileExpertSource() = default;
-FileExpertSource::~FileExpertSource() { advise_worker_.reset(); close(); }
+FileExpertSource::~FileExpertSource() { advise_worker_.reset(); close(); free_worker_.reset(); }
+
+void FileExpertSource::set_ram_deferred_free(bool on) {
+    if (!on && free_worker_) {
+        free_worker_->wait_idle();
+        collect_free_failures();
+    }
+    ram_deferred_free_ = on;
+    if (on && !free_worker_) free_worker_.reset(new FreeWorker());
+}
+
+void FileExpertSource::wait_free_idle() {
+    if (free_worker_) free_worker_->wait_idle();
+}
+
+uint64_t FileExpertSource::pending_free_bytes() const {
+    if (!free_worker_) return 0;
+    std::lock_guard<std::mutex> lk(free_worker_->mu);
+    return free_worker_->pending;
+}
+
+void FileExpertSource::collect_free_failures() {
+    if (!free_worker_) return;
+    std::vector<detail::HomeRegion> f;
+    {
+        std::lock_guard<std::mutex> lk(free_worker_->mu);
+        f.swap(free_worker_->failed);
+    }
+    for (const detail::HomeRegion& r : f) {
+        basalt::log::warn("basalt", "FileExpertSource: the deferred free of a dynamic RAM region of %.0f MiB failed: "
+                                    "kept apart, counted as held, retried at the next RAM command",
+                          (double) r.alloc_bytes / 1048576.0);
+        stranded_.push_back(r);
+    }
+}
 
 bool FileExpertSource::open(const FileRange& experts, int64_t n_layers, int64_t n_expert, std::string& err) {
     close();
@@ -298,14 +514,26 @@ void FileExpertSource::close() {
             std::free(top_arena_);
         }
     }
-    for (const detail::HomeRegion& r : homes_) {
-        if (r.pinned) (void) cudaFreeHost(r.arena);
+    for (detail::HomeRegion& r : homes_) {
+        if (r.dynamic) {
+            r.state = detail::DynState::Draining;
+            if (detail::dyn_region_release(r) != detail::DynState::Released) stranded_.push_back(r);
+        } else if (r.pinned) (void) cudaFreeHost(r.arena);
         else {
             if (r.locked > 0) basalt::platform::unlock_resident(r.arena, r.locked);
             std::free(r.arena);
         }
     }
     homes_.clear();
+    wait_free_idle();
+    (void) retry_stranded();
+    if (!stranded_.empty())
+        basalt::log::warn("basalt", "FileExpertSource: %lld dynamic RAM regions (%.0f MiB) could not be given back at "
+                                    "close; the process exit returns them",
+                          (long long) stranded_.size(), (double) stranded_bytes() / 1048576.0);
+    stranded_.clear();
+    ram_changes_ = 0;
+    ram_released_total_ = ram_added_total_ = 0;
     homes_pending_.clear();
     homes_next_ = 0;
     top_arena_ = nullptr;
@@ -1024,6 +1252,7 @@ uint64_t FileExpertSource::homes_reclaim() {
     uint64_t freed = 0;
     for (size_t k = homes_.size(); k-- > 0;) {
         const detail::HomeRegion r = homes_[k];
+        if (r.dynamic) continue;   // the RAM command gives dynamic regions back (shrink_ram_experts)
         if (detail::home_region_used(r, complement_offsets_)) continue;
         bool pending = false;
         for (const auto& p : homes_pending_) pending = pending || (p.second >= r.base && p.second - r.base < r.bytes);
@@ -1046,6 +1275,8 @@ uint64_t FileExpertSource::homes_reclaim() {
 
 uint64_t FileExpertSource::homes_compact() {
     if (!complement_ready_ || homes_.empty() || !homes_pending_.empty() || !staged_.empty() || exchange_live()) return 0;
+    // dynamic regions are the RAM command's (registered, given back whole): the compaction moves only the VRAM homes
+    if (std::any_of(homes_.begin(), homes_.end(), [](const detail::HomeRegion& r) { return r.dynamic; })) return 0;
     std::vector<std::pair<int32_t, int32_t>> live;
     uint64_t used = 0;
     for (size_t i = 0; i < complement_offsets_.size(); ++i) {
@@ -1074,6 +1305,27 @@ uint64_t FileExpertSource::homes_compact() {
     return held - homes_bytes();
 }
 
+size_t FileExpertSource::homes_release_vram() {
+    if (!complement_ready_ || homes_.empty() || base_ == nullptr || !homes_pending_.empty() || !staged_.empty() ||
+        exchange_live())
+        return 0;
+    size_t released = 0;
+    for (size_t i = 0; i < complement_offsets_.size(); ++i) {
+        const uint64_t off = complement_offsets_[i];
+        if (off == kNoComplement || off < homes_start()) continue;
+        const bool vram_home = std::any_of(homes_.begin(), homes_.end(), [&](const detail::HomeRegion& r) {
+            return !r.dynamic && off >= r.base && off - r.base < r.bytes;
+        });
+        if (!vram_home) continue;
+        const size_t l = i / (size_t) n_expert_;
+        spare_free_.emplace_back(off, layer_blob_bytes_[l]);
+        complement_offsets_[i] = kNoComplement;
+        ++released;
+    }
+    if (released > 0) ++places_gen_;
+    return released;
+}
+
 bool FileExpertSource::exchange_live() const {
     return std::any_of(override_.begin(), override_.end(), [](const uint8_t* p) { return p != nullptr; });
 }
@@ -1082,6 +1334,426 @@ uint64_t FileExpertSource::homes_bytes() const {
     uint64_t n = 0;
     for (const auto& r : homes_) n += r.bytes;
     return n;
+}
+
+uint64_t FileExpertSource::dynamic_resident_bytes() const {
+    uint64_t n = 0;
+    for (const auto& r : homes_)
+        if (r.dynamic) n += r.bytes;
+    return n;
+}
+
+uint64_t FileExpertSource::stranded_bytes() const {
+    uint64_t n = 0;
+    for (const auto& r : stranded_) n += detail::dyn_region_held(r);
+    return n;
+}
+
+FileExpertSource::RamStats FileExpertSource::ram_stats(const std::function<bool(int32_t, int32_t)>& on_gpu) const {
+    RamStats st;
+    st.fixed_bytes = fixed_resident_bytes();
+    st.dynamic_bytes = dynamic_resident_bytes();
+    st.vram_home_bytes = homes_bytes() - st.dynamic_bytes;
+    st.resident_bytes = elastic_resident_bytes();
+    st.stranded_bytes = stranded_bytes();
+    uint64_t dyn_alloc = 0;
+    st.pinned_bytes = (complement_pinned_ ? complement_pin_limit_ : 0) + (top_pinned_ ? top_bytes_ : 0);
+    for (const auto& r : homes_) {
+        if (r.dynamic) { dyn_alloc += r.alloc_bytes; ++st.regions; }
+        if (r.pinned) st.pinned_bytes += r.bytes;
+    }
+    st.physical_bytes = st.fixed_bytes + st.vram_home_bytes + dyn_alloc + st.stranded_bytes;
+    st.stranded_regions = (int64_t) stranded_.size();
+    if (free_worker_) {
+        std::lock_guard<std::mutex> lk(free_worker_->mu);
+        st.pending_free_bytes = free_worker_->pending;
+        st.async_frees = free_worker_->freed;
+        st.async_free_last_ms = free_worker_->last_ms;
+        st.async_free_max_ms = free_worker_->max_ms;
+        for (const detail::HomeRegion& r : free_worker_->failed) {   // failed, not collected yet: held all the same
+            st.stranded_bytes += r.alloc_bytes;
+            ++st.stranded_regions;
+        }
+        st.physical_bytes += st.pending_free_bytes;
+        for (const detail::HomeRegion& r : free_worker_->failed) st.physical_bytes += r.alloc_bytes;
+    }
+    st.changes = ram_changes_;
+    st.released_total_bytes = ram_released_total_;
+    st.added_total_bytes = ram_added_total_;
+    if (complement_ready_) {
+        const uint64_t hstart = homes_start();
+        const uint64_t page = std::max<uint64_t>(1, platform::system_page_size());
+        for (int64_t l = 0; l < n_layers_; ++l) {
+            const uint64_t blob = layer_blob_bytes_[(size_t) l];
+            for (int64_t e = 0; e < n_expert_; ++e) {
+                const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+                const uint64_t off = idx < complement_offsets_.size() ? complement_offsets_[idx] : kNoComplement;
+                if (off != kNoComplement) {
+                    ++st.resident_experts;
+                    if (off >= hstart) {
+                        const int r = detail::home_region_find(homes_, off, blob);
+                        if (r >= 0 && homes_[(size_t) r].dynamic) ++st.dynamic_experts;
+                    }
+                } else if (!on_gpu || !on_gpu((int32_t) l, (int32_t) e)) {
+                    ++st.ssd_experts;
+                    st.ssd_bytes += detail::cache_complement_stride(blob, page);   // what a growth places
+                }
+            }
+        }
+    }
+    st.max_bytes = st.resident_bytes + st.ssd_bytes;
+    return st;
+}
+
+bool FileExpertSource::give_back_dynamic(detail::HomeRegion r, RamAdjustResult* out) {
+    r.state = detail::DynState::Draining;
+    if (ram_deferred_free_ && free_worker_ && r.dynamic && r.arena != nullptr) {
+        // unregistered here (the driver's page tables: nothing on the GPU reads it after), freed by the worker
+        r.device = nullptr;
+        r.pinned = false;
+        if (r.registered) {
+            const auto t0 = std::chrono::steady_clock::now();
+            const bool ok = detail::ops().host_unregister(r.arena);
+            if (out != nullptr)
+                out->unregister_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            if (!ok) {
+                r.state = detail::DynState::StrandedRegistered;   // never free memory that may still be registered
+                basalt::log::warn("basalt", "FileExpertSource: a dynamic RAM region of %.0f MiB could not be "
+                                            "unregistered: kept apart, counted as held, retried at the next RAM command",
+                                  (double) r.alloc_bytes / 1048576.0);
+                stranded_.push_back(r);
+                if (out != nullptr) ++out->new_stranded;
+                return false;
+            }
+            r.registered = false;
+        }
+        free_worker_->push(r);
+        if (out != nullptr) {
+            out->deferred_free = true;
+            out->free_queued_bytes += r.alloc_bytes;
+        }
+        return true;
+    }
+    double ms[2] = {0, 0};
+    const detail::DynState s = detail::dyn_region_release(r, ms);
+    if (out != nullptr) {
+        out->unregister_ms += ms[0];
+        out->free_ms += ms[1];
+    }
+    if (s == detail::DynState::Released) return true;
+    basalt::log::warn("basalt", "FileExpertSource: a dynamic RAM region of %.0f MiB could not be given back (%s): kept "
+                                "apart, counted as held, retried at the next RAM command",
+                      (double) r.alloc_bytes / 1048576.0, detail::dyn_state_name(s));
+    stranded_.push_back(r);
+    if (out != nullptr) ++out->new_stranded;
+    return false;
+}
+
+int64_t FileExpertSource::retry_stranded() {
+    collect_free_failures();
+    int64_t n = 0;
+    for (size_t k = stranded_.size(); k-- > 0;) {
+        if (detail::dyn_region_release(stranded_[k]) != detail::DynState::Released) continue;
+        stranded_.erase(stranded_.begin() + (ptrdiff_t) k);
+        ++n;
+    }
+    return n;
+}
+
+bool FileExpertSource::shrink_ram_experts(uint64_t target_bytes, const std::vector<float>* usage, RamAdjustResult& out,
+                                          std::string& err, uint64_t max_release_bytes) {
+    using Ms = std::chrono::duration<double, std::milli>;
+    err.clear();
+    out = RamAdjustResult{};
+    out.requested_bytes = target_bytes;
+    if (!complement_ready_) { err = "RAM: the resident expert copy is not active"; return false; }
+    if (!homes_pending_.empty() || !staged_.empty() || exchange_live()) {
+        err = "RAM: an expert swap or a home take is in flight";
+        return false;
+    }
+    if (unpinned_) { err = "RAM: the resident copy is unpinned (asleep)"; return false; }
+    drain_advise();
+    out.retried_stranded = retry_stranded();
+    out.before_bytes = elastic_resident_bytes();
+    // the floor: the copy the load made and the VRAM cache's homes (only dynamic regions are given back here)
+    const uint64_t floor_b = out.before_bytes - dynamic_resident_bytes();
+    uint64_t effective = target_bytes;
+    if (effective < floor_b) {
+        effective = floor_b;
+        out.clamped = true;
+        out.stop_reason = "floor";
+    }
+    out.after_bytes = out.before_bytes;
+    if (out.before_bytes <= effective) return true;
+
+    const size_t n_regions = homes_.size();
+    std::vector<std::vector<size_t>> experts_in(n_regions);
+    std::vector<double> use_sum(n_regions, 0.0);
+    std::vector<uint8_t> has_free(n_regions, 0);
+    const uint64_t hstart = homes_start();
+    for (int64_t l = 0; l < n_layers_; ++l) {
+        const uint64_t blob = layer_blob_bytes_[(size_t) l];
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+            const uint64_t off = complement_offsets_[idx];
+            if (off == kNoComplement || off < hstart) continue;
+            const int r = detail::home_region_find(homes_, off, blob);
+            if (r < 0 || !homes_[(size_t) r].dynamic) continue;
+            experts_in[(size_t) r].push_back(idx);
+            if (usage != nullptr && idx < usage->size()) use_sum[(size_t) r] += (double) (*usage)[idx];
+        }
+    }
+    for (const auto& f : spare_free_) {
+        if (f.first < hstart) continue;
+        const int r = detail::home_region_find(homes_, f.first, f.second);
+        if (r >= 0) has_free[(size_t) r] = 1;
+    }
+    std::vector<size_t> order;
+    for (size_t k = 0; k < n_regions; ++k)
+        if (homes_[k].dynamic) order.push_back(k);
+    auto avg = [&](size_t k) { return experts_in[k].empty() ? 0.0 : use_sum[k] / (double) experts_in[k].size(); };
+    // coldest first: a region holding a free place of the adaptive swaps last, then the least used, then the newest
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (has_free[a] != has_free[b]) return has_free[a] < has_free[b];
+        if (avg(a) != avg(b)) return avg(a) < avg(b);
+        return homes_[a].base > homes_[b].base;
+    });
+    std::vector<uint8_t> drop(n_regions, 0);
+    uint64_t cur = out.before_bytes;
+    for (size_t k : order) {
+        if (cur <= effective) break;
+        if (max_release_bytes > 0 && cur < out.before_bytes && out.before_bytes - cur + homes_[k].bytes > max_release_bytes)
+            break;   // a stepped shrink: the rest at the next step (coldest first, so no smaller region is picked instead)
+        drop[k] = 1;
+        cur -= homes_[k].bytes;
+    }
+    // 1. take the chosen regions out of every lookup: their experts' places, their free places, the region table
+    std::vector<detail::HomeRegion> victims, kept;
+    for (size_t k = 0; k < n_regions; ++k) {
+        if (!drop[k]) { kept.push_back(homes_[k]); continue; }
+        const detail::HomeRegion& r = homes_[k];
+        for (size_t idx : experts_in[k]) {
+            complement_offsets_[idx] = kNoComplement;
+            ++out.evicted_experts;
+        }
+        spare_free_.erase(std::remove_if(spare_free_.begin(), spare_free_.end(),
+                                         [&](const std::pair<uint64_t, uint64_t>& f) {
+                                             return f.first >= r.base && f.first - r.base < r.bytes;
+                                         }),
+                          spare_free_.end());
+        victims.push_back(r);
+        victims.back().state = detail::DynState::Draining;
+    }
+    if (victims.empty()) {
+        out.clamped = true;
+        if (out.stop_reason.empty()) out.stop_reason = "nothing to give back";
+        return true;
+    }
+    homes_.swap(kept);
+    ++places_gen_;
+    // 2. give them back (the engine has synchronized the GPU and drained every reader before the command)
+    for (const detail::HomeRegion& r : victims) {
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!give_back_dynamic(r, &out)) ++out.failed_steps;
+        out.released_bytes += r.bytes;
+        ++out.steps;
+        out.step_max_ms = std::max(out.step_max_ms, Ms(std::chrono::steady_clock::now() - t0).count());
+    }
+    ++ram_changes_;
+    ram_released_total_ += out.released_bytes;
+    out.operation = "shrink";
+    out.after_bytes = elastic_resident_bytes();
+    return true;
+}
+
+bool FileExpertSource::expand_ram_experts(uint64_t target_bytes, const std::vector<float>* usage,
+                                          const std::vector<int32_t>* rank,
+                                          const std::function<bool(int32_t, int32_t)>& on_gpu,
+                                          const std::function<bool(uint64_t&)>& dxgi_allowance, RamAdjustResult& out,
+                                          std::string& err) {
+    using Ms = std::chrono::duration<double, std::milli>;
+    using SClock = std::chrono::steady_clock;
+    err.clear();
+    out = RamAdjustResult{};
+    out.requested_bytes = target_bytes;
+    if (!complement_ready_) { err = "RAM: the resident expert copy is not active"; return false; }
+    if (!homes_pending_.empty() || !staged_.empty() || exchange_live()) {
+        err = "RAM: an expert swap or a home take is in flight";
+        return false;
+    }
+    if (unpinned_) { err = "RAM: the resident copy is unpinned (asleep)"; return false; }
+    drain_advise();
+    wait_free_idle();   // the deferred frees in flight first: their pages are not free RAM before
+    out.retried_stranded = retry_stranded();
+    out.before_bytes = out.after_bytes = elastic_resident_bytes();
+    if (target_bytes <= out.before_bytes) return true;
+
+    const bool ranked = rank != nullptr && rank->size() >= complement_offsets_.size();
+    struct Cand { int32_t layer, expert; float use; int32_t rank; };
+    std::vector<Cand> cands;
+    for (int64_t l = 0; l < n_layers_; ++l)
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+            if (complement_offsets_[idx] != kNoComplement) continue;
+            if (on_gpu && on_gpu((int32_t) l, (int32_t) e)) continue;
+            cands.push_back({(int32_t) l, (int32_t) e, usage != nullptr && idx < usage->size() ? (*usage)[idx] : 0.0f,
+                             ranked ? (*rank)[idx] : std::numeric_limits<int32_t>::max()});
+        }
+    if (cands.empty()) { out.stop_reason = "every expert is held already"; return true; }
+    // the hottest experts the SSD serves first: the most used now, then the profile's rank
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.use != b.use) return a.use > b.use;
+        if (a.rank != b.rank) return a.rank < b.rank;
+        return a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert;
+    });
+    if (homes_next_ < homes_start()) homes_next_ = homes_start();
+    const uint64_t page = std::max<uint64_t>(1, platform::system_page_size());
+    size_t pos = 0;
+    uint64_t cur = out.before_bytes;
+    auto fail_step = [&](const std::string& why) {
+        ++out.failed_steps;
+        out.clamped = true;
+        out.stop_reason = why;
+        if (out.added_bytes == 0) err = "RAM: " + why;
+    };
+    while (cur < target_bytes && pos < cands.size()) {
+        const uint64_t limit = std::min(ram_elastic_region_bytes_, target_bytes - cur);
+        std::vector<std::pair<int32_t, int32_t>> chunk;
+        std::vector<uint64_t> at;
+        uint64_t bytes = 0;
+        while (pos < cands.size()) {
+            // page-aligned places, as the load's copy: unbuffered reads land in place and the alias stays page-granular
+            const uint64_t b = detail::cache_complement_stride(layer_blob_bytes_[(size_t) cands[pos].layer], page);
+            if (b > limit - bytes) break;
+            at.push_back(bytes);
+            chunk.emplace_back(cands[pos].layer, cands[pos].expert);
+            bytes += b;
+            ++pos;
+        }
+        // less than the next expert is left to the target: reached, as near as whole experts go (not clamped)
+        if (chunk.empty()) { out.stop_reason = "within one expert of the target"; break; }
+        const auto step0 = SClock::now();
+        const uint64_t padded = (bytes + (2ull << 20) - 1) / (2ull << 20) * (2ull << 20);
+        // this process's own checks just before the allocation: the RAM above the reserve and the homes reserve, and
+        // what the DXGI non-local budget of this process still allows to be registered
+        bool known = false;
+        const uint64_t room = basalt::platform::ram_budget(&known, true);
+        if (known && (padded > room || homes_reserve_ > room - padded)) {
+            out.clamped = true;
+            out.stop_reason = "ram: " + std::to_string(room >> 20) + " MiB free above the RAM floor";
+            break;
+        }
+        uint64_t allowance = 0;
+        if (dxgi_allowance && dxgi_allowance(allowance) && allowance < padded) {
+            out.clamped = true;
+            out.stop_reason = "dxgi: " + std::to_string(allowance >> 20) + " MiB of non-local allowance left";
+            break;
+        }
+        detail::HomeRegion r;
+        auto t = SClock::now();
+        if (!detail::dyn_region_create(bytes, r)) { fail_step("allocation of " + std::to_string(padded >> 20) + " MiB failed"); break; }
+        out.alloc_ms += Ms(SClock::now() - t).count();
+        LoadPlan plan;
+        const int load_file = fd_ >= 0 ? plan.file_fd(fd_) : plan.file(path_);
+        for (size_t m = 0; m < chunk.size(); ++m) {
+            LoadItem it;
+            it.file = load_file;
+            it.off = file_off_ + layer_offsets_[(size_t) chunk[m].first] +
+                     (uint64_t) chunk[m].second * layer_blob_bytes_[(size_t) chunk[m].first];
+            it.bytes = layer_blob_bytes_[(size_t) chunk[m].first];
+            it.host = (uint8_t*) r.arena + (size_t) at[m];
+            it.count = 0;
+            plan.add(it);
+        }
+        t = SClock::now();
+        Loader loader;
+        std::string read_err;
+        bool read_ok = loader.run(plan, read_err);
+        if (read_ok && detail::ops().after_read != nullptr && !detail::ops().after_read((const uint8_t*) r.arena, bytes)) {
+            read_ok = false;
+            read_err = "the read was refused (test)";
+        }
+        out.read_ms += Ms(SClock::now() - t).count();
+        if (!read_ok) {
+            (void) give_back_dynamic(r, &out);
+            fail_step("reading the experts failed: " + read_err);
+            break;
+        }
+        if (!loader.unbuffered()) out.buffered_reads = true;
+        t = SClock::now();
+        std::string pin_err;
+        const bool pinned = detail::dyn_region_pin(r, pin_err);
+        out.register_ms += Ms(SClock::now() - t).count();
+        if (!pinned) {
+            if (r.state == detail::DynState::StrandedRegistered) {
+                stranded_.push_back(r);
+                ++out.new_stranded;
+            } else {
+                (void) give_back_dynamic(r, &out);
+            }
+            fail_step(pin_err);
+            break;
+        }
+        // publish: the region joins the lookups, then its experts' places point into it
+        r.base = homes_next_;
+        homes_next_ += r.bytes;
+        r.state = detail::DynState::Live;
+        homes_.push_back(r);
+        for (size_t m = 0; m < chunk.size(); ++m)
+            complement_offsets_[(size_t) chunk[m].first * (size_t) n_expert_ + (size_t) chunk[m].second] = r.base + at[m];
+        ++places_gen_;
+        out.added_bytes += r.bytes;
+        out.loaded_experts += (int64_t) chunk.size();
+        ++out.steps;
+        out.step_max_ms = std::max(out.step_max_ms, Ms(SClock::now() - step0).count());
+        cur = elastic_resident_bytes();
+    }
+    if (out.buffered_reads && fd_ >= 0) basalt::platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+    if (out.added_bytes > 0) {
+        ++ram_changes_;
+        ram_added_total_ += out.added_bytes;
+        out.operation = "expand";
+    }
+    out.after_bytes = elastic_resident_bytes();
+    return err.empty();
+}
+
+bool FileExpertSource::check_places(std::string& why) const {
+    why.clear();
+    const uint64_t hstart = homes_start();
+    for (size_t k = 0; k < homes_.size(); ++k) {
+        const detail::HomeRegion& r = homes_[k];
+        if (r.arena == nullptr) { why = "a region in the table holds no memory"; return false; }
+        if (r.dynamic && (r.state != detail::DynState::Live || !r.registered || r.device == nullptr)) {
+            why = std::string("a dynamic region in the table is ") + detail::dyn_state_name(r.state);
+            return false;
+        }
+        if (r.base < hstart) { why = "a region lies inside the fixed copy"; return false; }
+        if (k > 0 && r.base < homes_[k - 1].base + homes_[k - 1].bytes) { why = "regions overlap or are out of order"; return false; }
+    }
+    for (const detail::HomeRegion& r : stranded_) {
+        if (r.state != detail::DynState::StrandedRegistered && r.state != detail::DynState::StrandedUnregistered) {
+            why = std::string("a kept-apart region is ") + detail::dyn_state_name(r.state);
+            return false;
+        }
+        for (const detail::HomeRegion& h : homes_)
+            if (h.arena == r.arena) { why = "a stranded region is still in the table"; return false; }
+    }
+    auto in_copy = [&](uint64_t off, uint64_t bytes) {
+        if (off < complement_bytes_) return bytes <= complement_bytes_ - off;
+        if (off < hstart) return bytes <= hstart - off;
+        return detail::home_region_find(homes_, off, bytes) >= 0;
+    };
+    for (size_t idx = 0; idx < complement_offsets_.size(); ++idx) {
+        const uint64_t off = complement_offsets_[idx];
+        if (off == kNoComplement) continue;
+        const uint64_t bytes = layer_blob_bytes_[idx / (size_t) n_expert_];
+        if (!in_copy(off, bytes)) { why = "an expert's place points outside the copy and every Live region"; return false; }
+    }
+    for (const auto& f : spare_free_)
+        if (!in_copy(f.first, f.second)) { why = "a free place points outside the copy and every Live region"; return false; }
+    if (elastic_resident_bytes() != fixed_resident_bytes() + homes_bytes()) { why = "the byte counts do not add up"; return false; }
+    return true;
 }
 
 uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>& rank,
@@ -1371,7 +2043,13 @@ struct FileExpertSource::AdviseWorker {
     ~AdviseWorker() {
         { std::lock_guard<std::mutex> g(mu); stop = true; }
         cv.notify_one();
+        done_cv.notify_all();
         th.join();
+    }
+    /// Until nothing is queued or being advised (advise_pairs reads the offsets).
+    void drain() {
+        std::unique_lock<std::mutex> g(mu);
+        done_cv.wait(g, [this] { return stop || (q.empty() && !busy); });
     }
     void run() {
         std::vector<std::pair<int32_t, int32_t>> batch;
@@ -1379,21 +2057,32 @@ struct FileExpertSource::AdviseWorker {
             {
                 std::unique_lock<std::mutex> g(mu);
                 cv.wait(g, [this] { return stop || !q.empty(); });
-                if (q.empty()) return;
+                if (q.empty()) { done_cv.notify_all(); return; }
                 batch.swap(q);
+                busy = true;
             }
             (void) src->advise_pairs(batch.data(), (int64_t) batch.size());
             batch.clear();
+            {
+                std::lock_guard<std::mutex> g(mu);
+                busy = false;
+            }
+            done_cv.notify_all();
         }
     }
     static constexpr size_t kMaxQueued = 512;
     const FileExpertSource* src;
     std::mutex mu;
-    std::condition_variable cv;
+    std::condition_variable cv, done_cv;
     std::vector<std::pair<int32_t, int32_t>> q;
+    bool busy = false;
     bool stop = false;
     std::thread th;
 };
+
+void FileExpertSource::drain_advise() {
+    if (advise_worker_) advise_worker_->drain();
+}
 
 void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) const {
     if (base_ == nullptr || ids == nullptr || n <= 0 || !basalt::platform::read_ahead_enabled()) return;

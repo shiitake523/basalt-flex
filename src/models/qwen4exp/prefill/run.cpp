@@ -33,17 +33,23 @@ bool Prefill::Run::execute() {
     // depend only on the tokens (the two before a position name its n-grams), so this is the same data.
     // cuBLAS's PLE products load a kernel on their first launch at a new row count: the sub-batch sizes this prompt reaches
     // that the start did not warm (a chunk's short last sub-batch) are warmed on a thread beside the first chunk
+    // (P7-N2-4R-2A: the warms run one at a time and only with room above the reserve - warm_gate.hpp; the row counts
+    // the start warmed are marked done there, so none is skipped here by number)
     if (ple_batch) {
         const int64_t hd = basalt::kernels::ple_hc_dim();
         const int64_t sb_max = (int64_t) (m.region_bytes / ((uint64_t) (3 * hd + N + 4) * 4 + (uint64_t) N * 2 + 4096));
-        for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
-            const int64_t cl = chunk_len(c0), sb = std::min(cl, sb_max);
-            for (const int64_t rows : {sb, cl % sb})
-                if (rows > 0 && rows != 4096 && rows != 16384 && rows != 32768) basalt::prefill::Gemm::warm_ple_products(rows);
-        }
+        basalt::prefill::Gemm::WarmPlan plan;
+        plan.tokens = n;
+        plan.sb_max = sb_max;
+        plan.region_bytes = (uint64_t) m.region_bytes;
+        for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) plan.chunk_lens.push_back(chunk_len(c0));
+        basalt::prefill::Gemm::warm_ple_products(basalt::prefill::warm::sub_batch_rows(plan.chunk_lens, sb_max), &plan);
     }
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
+        // a warm beside the chunks that met a fatal CUDA error: the context is lost, the engine stops (as the kernels'
+        // own checks do)
+        basalt::prefill::Gemm::exit_if_ple_warm_fatal("prefill");
         Chunk chunk(*this, c0);
         if (!chunk.execute()) return false;
         const int flow = chunk.finish();

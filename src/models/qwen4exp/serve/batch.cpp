@@ -52,29 +52,37 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     }
     slots_running_ = running;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
+    if (adapt_failed_) { e = "an adaptive refill failed"; return false; }
     room_take();
-    apply_pending(o.reproducible);   // --reproducible: swaps in flight take their next phase at each round, not when their copies happen to be done
+    if (!apply_pending(o.reproducible)) { e = "an adaptive refill failed"; return false; }   // --reproducible: swaps in flight take their next phase at each round, not when their copies happen to be done
     if (batch_adapt) {
+        static const bool nonblock = basalt::core::exp_flag("adapt_nonblock", 1) != 0;
+        static const int64_t adapt_every_exp = basalt::core::exp_flag("adapt_every", 0);
+        const int64_t every = adapt_every_exp > 0 ? adapt_every_exp : (int64_t) o.adapt_every;
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
-        // each step lands at its window count, whether or not the copies are done (the window waits for them): which
-        // experts the GPU computes and which the CPU does round differently, so a swap landing when a copy happens to
-        // finish would change a row's bits from run to run
-        if (ba_job) ba_join();
-        {
+        const bool nb = nonblock && !o.reproducible;
+        // each step lands at its window count when reproducible; otherwise poll the background worker and DMA event
+        // without stalling the decode loop on incomplete copies
+        if (!(nb && ba_job && !ba_thr.finished())) {
+            if (ba_job) ba_join();
             if (xq_stage != 0) {
-                const int was = xq_stage;
-                ok = xq_advance(true);
-                // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
-                // for them while the worker runs them
-                if (ok && was == 1 && xq_stage == 2)
-                    if (std::function<void()> copies = ver.take_post_launch()) {
-                        ba_thr.run(std::move(copies));
-                        ba_job = true;
-                    }
-                acted = true;
-            } else if (ba_win % o.adapt_every == 0) {
+                const cudaError_t q = nb && xq_error == cudaSuccess ? cudaEventQuery(adapt_ev) : xq_error;
+                if (xq_error != cudaSuccess || q != cudaErrorNotReady) {
+                    if (q != cudaSuccess) { xq_error = q; adapt_failed_ = true; }
+                    const int was = xq_stage;
+                    ok = xq_advance(true);
+                    // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
+                    // for them while the worker runs them
+                    if (ok && was == 1 && xq_stage == 2)
+                        if (std::function<void()> copies = ver.take_post_launch()) {
+                            ba_thr.run(std::move(copies));
+                            ba_job = true;
+                        }
+                    acted = true;
+                }
+            } else if (ba_win % every == 0) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
                 ba_swaps += (int64_t) xq.size();

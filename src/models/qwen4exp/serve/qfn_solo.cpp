@@ -21,8 +21,13 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     // the slot's own state under the solo windows: a view carrying it, slot 0's too (bound to the solo session itself, a slot-0
     // window differs from the same window in a batch)
     if (solo_bound_ != nullptr) solo_leave(e);
-    make_view(rviews[(size_t) b], b);
-    basalt::core::SessionState* view = &rviews[(size_t) b];
+    basalt::core::SessionState* view = nullptr;
+    if (b == 0 && slot0_is_solo && basalt::core::exp_flag("solo_home_ss", 1) != 0) {
+        view = &ss;
+    } else {
+        make_view(rviews[(size_t) b], b);
+        view = &rviews[(size_t) b];
+    }
     // each slot that runs alone keeps its own set of solo graphs, up to kSoloSets of them (a slot past that takes the least
     // recently used slot's set, pointed at it); a set takes device memory: with the elastic KV it comes out of the expert
     // cache, as a batch window's does
@@ -82,6 +87,13 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
+    if (r.pos == 0 && solo_df_rule_on_) {
+        for (int j = 0; j < basalt::core::kDraftRuleMax; ++j) {
+            solo_rule_.attempts[j] = 0.0f;
+            solo_rule_.accepts[j] = 0.0f;
+        }
+        solo_dpos_ = -1;
+    }
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
     if (bslot_ss.empty()) {   // a start without slots has no round to run these
         if (mtp_on && !mtp.use_main(e)) return {Status::Error, e};
@@ -137,6 +149,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
             if (!solo_early_ && solo_early_err_.empty()) solo_early_err_ = "dflash2: the early commit failed";
         });
     }
+    const Clock::time_point w0 = Clock::now();
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     ver.set_taps_hook(nullptr);
     if (!ran || drive.d.failed) {
@@ -144,6 +157,11 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         return {Status::Error, e};
     }
     if (!solo_early_err_.empty()) return {Status::Error, solo_early_err_};
+    const Clock::time_point w1 = Clock::now();
+    bt_run += std::chrono::duration<double, std::milli>(w1 - w0).count();
+    ++bt_windows;
+    bt_rows += r.n_tokens;
+    last_window_end_ = w1;
     solo_T_ = r.n_tokens;
     solo_pos_ = r.pos;
     solo_own_ = r.drawn_drafts;
@@ -158,16 +176,22 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
 Result QfnEngine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
+    bt_slotwin += 1;
+    bt_tokens += keep;
+    bt_dr_off += solo_T_ - 1;
+    bt_dr_acc += keep - 1;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
-    if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
+    if (solo_rule_on_ || solo_df_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
         float lp[basalt::kernels::kLogprobStride];
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
     // the block drafter's context takes every window's kept rows, drafted after or not
+    const Clock::time_point c0 = Clock::now();
     if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e))
         return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
+    bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
     return {};
 }
 
@@ -233,6 +257,16 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
 Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     std::string e, ce;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
+    if (solo_df_rule_on_) {
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - solo_w0_).count();
+        if (solo_dpos_ >= 0 && solo_pos_ == solo_dpos_ && solo_T_ > 0 && ms < 100.0)
+            solo_rule_.observe_ms(solo_T_, ms);
+        solo_w0_ = now;
+        solo_dpos_ = pos;
+        solo_rule_.fill(solo_rule_now_);
+    }
+    const Clock::time_point d0 = Clock::now();
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
     const cudaStream_t s = ver.stream();
     if (!dflash2.draft(sess, anchor, pos, s, e))
@@ -241,6 +275,7 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
     solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
+    bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     return {};
 }
 

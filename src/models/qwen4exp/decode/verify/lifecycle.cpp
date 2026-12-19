@@ -36,6 +36,7 @@ namespace basalt::core {
 using namespace verify_detail;
 
 Verifier::~Verifier() {
+    ple_async_stop();
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
     for (auto& slot : g_live) {
@@ -353,6 +354,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                          ? basalt::kernels::kMidChainMaxT : 4;
         gdn_in_place_ = basalt::core::exp_flag("gdn_in_place", 1) != 0;
         mid_rec_flags_ = basalt::core::exp_flag("mid_rec_flags", 0) != 0;
+        df_early_dm_ = basalt::core::exp_flag("df_early_dm", 1) != 0;
+        ple_async_ = basalt::core::exp_flag("ple_async", 1) != 0;
     }
     if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_) ||
         cudaStreamCreateWithPriority(&lz_s_, cudaStreamNonBlocking, cs_prio) != cudaSuccess ||

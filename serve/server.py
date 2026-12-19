@@ -56,6 +56,7 @@ from serve.util.logbuf import ColorStream, LogBuffer, TeeStream, tail_file  # no
 from serve.util.loglevel import ERR, WARN, LevelReader                     # noqa: E402
 from serve.util.console import LEGEND, tagged  # noqa: E402
 from serve.util.lazy import Lazy  # noqa: E402
+from serve import load_gate  # noqa: E402
 from serve.util.parallel import parallel_map  # noqa: E402
 from serve.util.text import ByteTokenizer  # noqa: E402
 
@@ -437,6 +438,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                   video_max_tokens=a.video_max_tokens or dialect.video_max_tokens or VIDEO_MAX_TOKENS,
                   more_samplers=more_samplers, gbnf_grammar=gbnf_grammar)
     svc.logs = logs
+    svc.load_gate = load_gate.shared(a.autoload)
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
@@ -731,7 +733,11 @@ def main() -> int:
         if a.mock_engine:
             for s in services:
                 s.on_loaded()
-        if not a.mock_engine and not a.lazy and first is not None:
+        if not a.autoload:
+            gate = load_gate.shared(a.autoload)
+            print(tagged("model", "unloaded; loads only through the supervisor (autoload off" +
+                         ("" if gate.key else f", and no {load_gate.KEY_ENV}: every load is refused") + ")"), flush=True)
+        if not a.mock_engine and not a.lazy and a.autoload and first is not None:
             if multi or first in router.pools:
                 router.preload(first)                   # the first entry; a failed load leaves the others servable
             else:

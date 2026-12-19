@@ -157,12 +157,14 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         return false;
     }
     const uint64_t total = (want + g - 1) / g * g;
-    // uniform segments (--vram-elastic), or large head segments then granule-sized ones over the elastic tail
-    const uint64_t seg = seg_req_ > 0 ? ((uint64_t) seg_req_ + g - 1) / g * g : g;
-    const uint64_t tail = std::min<uint64_t>(total, (uint64_t) std::max<int64_t>(tail_req_, 0) / g * g);
-    const uint64_t head_end = seg_req_ > 0 ? 0 : total - tail;
-    const uint64_t head_seg = std::max<uint64_t>(g, (1ull << 30) / g * g);
-    seg_ = (int64_t) seg;
+    // uniform segments (--vram-elastic), granule-sized elastic tail (elastic KV), or both:
+    // head [0, total - tail) uses seg_req_ (or 1 GiB) and tail [total - tail, total) uses driver granularity g.
+    const uint64_t tail = tail_req_ > 0 ? std::min<uint64_t>(total, (uint64_t) tail_req_ / g * g) : 0;
+    const uint64_t head_end = total - tail;
+    const uint64_t head_seg = seg_req_ > 0 ? ((uint64_t) seg_req_ + g - 1) / g * g
+                                           : std::max<uint64_t>(g, (1ull << 30) / g * g);
+    const uint64_t tail_seg = tail > 0 ? g : head_seg;
+    seg_ = (int64_t) (seg_req_ > 0 ? head_seg : g);
     head_end_ = (int64_t) head_end;
     base_ = vmm::reserve(total);
     if (base_ == nullptr) {
@@ -171,7 +173,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
     }
     reserved_ = total;
     for (uint64_t at = 0; at < total;) {
-        const uint64_t n = at < head_end ? std::min(head_seg, head_end - at) : std::min(seg, total - at);
+        const uint64_t n = at < head_end ? std::min(head_seg, head_end - at) : std::min(tail_seg, total - at);
         segs_.push_back(0);
         seg_off_.push_back((int64_t) at);
         seg_size_.push_back((int64_t) n);
@@ -274,7 +276,7 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
 }
 
 int64_t ExpertCache::elastic_bytes() const {
-    return segs_.empty() || seg_req_ > 0 ? 0 : (int64_t) reserved_ - head_end_;
+    return segs_.empty() || tail_req_ <= 0 ? 0 : (int64_t) reserved_ - head_end_;
 }
 
 bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int64_t blob_bytes,

@@ -1,3 +1,4 @@
+#include "basalt/core/diag.hpp"
 #include "common.hpp"
 #include "record.hpp"
 #include "expert_plan.hpp"
@@ -109,7 +110,18 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             cudaEventRecord(v_.lz_join_, v_.lz_s_);
             lz_open = true;
         }
-        if (glue_on) {
+        if (v_.tile_type(l) != 0) {   // NVFP4 mixed-tier: CUDA0's groups on tensor-core tiles (80b9e531)
+            v_.landed_glue_ = false;
+            basalt::kernels::moe::Experts ex;
+            ex.n_expert = (int) g.n_expert;
+            ex.hidden = (int) f.n_embd;
+            ex.ff = (int) f.n_ff;
+            const basalt::kernels::moe::TilePlan tp{P->ptr, P->start, P->counts, P->dst, P->tok, n * (int) K};
+            uint16_t* h16 = static_cast<uint16_t*>(v_.hit_scratch_);
+            PdlScope ps(pdl, true);
+            basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
+            basalt::kernels::moe::down_tile(ex, tp, h16, parts_out, cs);
+        } else if (glue_on) {
             DmGlueArgs ga;
             ga.ids = v_.ids_; ga.ptab = v_.dm_->ptab0 + l * g.n_expert;
             ga.n_tok = n; ga.k = (int) K; ga.n_expert = (int) g.n_expert;
@@ -130,7 +142,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
                                   gx, v_.hit_scratch_, parts_out, cs);
         }
-        if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // the staged share, once its copy is in staging
+        if (v_.dm_->stage_src != nullptr && (v_.batch_rec_ || exp_flag("solo_stage", 0) != 0)) {   // the staged share, once its copy is in staging
             cudaStreamWaitEvent(cs, v_.dm_->st_join, 0);
             PdlScope pst(false);
             native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, gx,
@@ -222,6 +234,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         comb_def = true;
     } else if (n > 1) {   // one launch for the window's rows
         try {
+            PdlScope pc(pdl);   // after the experts' last kernel
             native_moe_combine_multi(v_.parts_, v_.w_, v_.shared_, v_.bo_, N, K, n, cs);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
     } else

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Iterator
 
-from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
+from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, PartialVramChange, StaleEngine, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
@@ -22,6 +22,7 @@ from serve.util import vram
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
 from serve.util.lazy import Lazy
+from serve.load_gate import LoadGate
 from serve.models import Dialect, dialect_for
 from serve.prompt import CTX_SLACK, REPLY_KEY, PromptText, overflow_error, room_error
 from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_strings
@@ -87,6 +88,7 @@ class Service:
     loading = booting = False                      # a load or wake runs; the start-up load runs
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
     on_loaded = None                                    # called after each weights load or wake this service ran
+    load_gate = LoadGate()                              # autoload on; also for a Service made without __init__
     external_sleep = False                              # only an explicit wake may take the GPU back
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
@@ -196,7 +198,13 @@ class Service:
         self.vram_queued: dict | None = None            # POST /v1/vram not yet applied: {"reserve_mib": N | None}
         self.vram_applied: dict | None = None           # the last one applied: {"reserve_mib": ..., "at": ...}
         self.vram_error: str | None = None              # why the last queued one was refused by the engine
+        self.vram_partial: dict | None = None           # P7-N2-4: what the RAM step of a refused change did
         self.vram_worker: threading.Thread | None = None
+        self.ram_cv = threading.Condition()             # guards the queued RAM resize below
+        self.ram_queued: dict | None = None             # POST /v1/ram not applied yet: {"resident_budget_mib": N}
+        self.ram_applied: dict | None = None            # the last one applied: {"resident_budget_mib": ..., "at": ...}
+        self.ram_error: str | None = None               # why the last queued one was refused by the engine
+        self.ram_worker: threading.Thread | None = None
         self.stopping = threading.Event()               # set at shutdown: nothing starts the engine again
         self.embeddings = threading.local()           # this request's image embeddings file
         self.api_key = ""                              # when set, /v1/* requires it
@@ -246,6 +254,7 @@ class Service:
         self.idle_sleep_s = 0
         self.min_free_vram_mib = 0
         self.before_load = None
+        self.load_gate = LoadGate()                     # autoload on: every load as the release (server.py shares one)
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
@@ -462,6 +471,8 @@ class Service:
     def _ensure_loaded(self):
         if self.stopping.is_set():
             raise EngineDied("the server is stopping")
+        if not self.loaded() or getattr(self.engine, "asleep", False) is True:
+            self.load_gate.check()                      # autoload off: refused before anything is allocated
         if getattr(self.engine, "asleep", False) is True:
             self._wake()
         if self.loaded():
@@ -526,14 +537,48 @@ class Service:
             except (ValueError, EngineDied) as e:
                 print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
 
-    def vram(self, reserve_mib: int | None) -> dict:
+    def vram(self, reserve_mib: int | None, evict: str | None = None, margin_mib: int | None = None,
+             ram_budget_mib: int | None = None, engine_id: str | None = None, homes_only: bool = False) -> dict:
         """POST /v1/vram: keep `reserve_mib` of VRAM free (None: the starting reserve). Applied now when no request
         runs; otherwise queued ({"status": "pending"}), replacing an earlier queued one, and applied when the running
         requests have finished: requests arriving meanwhile wait, so a steady load cannot hold it off. Needs
-        --vram-elastic; an unloaded engine applies it on load."""
+        --vram-elastic; an unloaded engine applies it on load.
+        P7-N2-3D: `evict` (auto, ram, lean, ssd) and `margin_mib` say where the experts a shrink gives up go (an engine with
+        vram_evict=1). `ram_budget_mib`: the RAM tier is shrunk to it first, in the same gap (RAM -> SSD), and the
+        experts the VRAM gives up then go to the SSD, never into the RAM just freed. `engine_id`: as for /v1/ram.
+        P7-N2-4: `engine_id` with no engine running (unloaded, or the process ended) is stale too - the change never
+        becomes the reserve a later load applies. `homes_only`: no resize at all, only the RAM homes a VRAM shrink took
+        are handed back (the expert cache keeps its size whatever the free VRAM is); the reserve is not touched."""
         if not hasattr(self.engine, "vram"):
             raise ValueError("this engine cannot resize its VRAM use")
+        info = getattr(self.engine, "info", {}) or {}
+        if homes_only and (reserve_mib is not None or evict is not None or margin_mib is not None
+                           or ram_budget_mib is not None):
+            raise ValueError("homes_only: no reserve_mib, evict, margin_mib or ram_budget_mib with it (nothing is "
+                             "resized)")
+        if (evict is not None or margin_mib is not None or ram_budget_mib is not None or homes_only) \
+                and self.loaded() and not info.get("vram_evict"):
+            raise ValueError("this engine has no choice of where the experts go (needs vram_evict=1: the resident RAM "
+                             "mode with --vram-elastic)")
+        if ram_budget_mib is not None:
+            if evict not in (None, "ssd"):
+                raise ValueError("ram_budget_mib: the experts the VRAM gives up then go to the SSD (evict: ssd)")
+            evict = "ssd"
+        now_id = self.engine_id()
+        if engine_id is not None and (not self.loaded() or now_id is None or engine_id != now_id):
+            raise StaleEngine(f"the VRAM change was meant for engine {engine_id}; "
+                              f"{'engine ' + now_id + ' runs now' if self.loaded() and now_id else 'no engine runs now'} "
+                              f"(not applied)")
+        if homes_only and not self.loaded():
+            raise ValueError("homes_only: the model is not loaded (no RAM homes to hand back)")
         mine = {"reserve_mib": reserve_mib}
+        for k, v in (("evict", evict), ("margin_mib", margin_mib), ("ram_budget_mib", ram_budget_mib)):
+            if v is not None:
+                mine[k] = v
+        if homes_only:
+            mine["homes_only"] = True
+        if engine_id is not None:
+            mine["engine_id"] = now_id if now_id is not None else engine_id
         with self.vram_cv:
             replaced = self.vram_queued is not None
             self.vram_queued = mine
@@ -578,6 +623,19 @@ class Service:
             if job is None:
                 return None
             reserve_mib = job["reserve_mib"]
+            if job.get("engine_id") is not None and (not self.loaded() or job["engine_id"] != self.engine_id()):
+                # P7-N2-4: also when no engine runs now - a queued change never becomes the next load's reserve
+                raise StaleEngine(f"the VRAM change was meant for engine {job['engine_id']}; "
+                                  f"{'engine ' + str(self.engine_id()) + ' runs now' if self.loaded() else 'no engine runs now'}"
+                                  f" (not applied)")
+            if job.get("homes_only"):
+                if not self.loaded() or getattr(self.engine, "asleep", False) is True:
+                    raise ValueError("homes_only: the model is not loaded or asleep (nothing handed back)")
+                got = self.engine.vram(None, homes_only=True)       # the reserve is not touched
+                out = {"status": "ok", **got}
+                with self.vram_cv:
+                    self.vram_error = None
+                return out
             if not self.loaded():
                 self.vram_reserve = reserve_mib
                 out = {"status": "not loaded", "reserve_mib": reserve_mib, "note": "applied when the model loads"}
@@ -585,7 +643,24 @@ class Service:
                 self.vram_reserve = reserve_mib
                 out = {"status": "asleep", "reserve_mib": reserve_mib, "note": "applied when the model wakes"}
             else:
-                got = self.engine.vram(reserve_mib)
+                ram_out = None
+                if job.get("ram_budget_mib") is not None:     # RAM -> SSD first, in the same gap
+                    ram_out = self.engine.ram(job["ram_budget_mib"], shrink_only=True)
+                ram_first = None if ram_out is None else {k: ram_out.get(k) for k in (
+                    "status", "operation", "before_mib", "actual_mib", "released_mib", "total_ms",
+                    "ram_pending_free_mib", "ram_stranded_mib")}
+                kw = {k: job[k] for k in ("evict", "margin_mib") if k in job}
+                try:
+                    got = self.engine.vram(reserve_mib, **kw) if kw else self.engine.vram(reserve_mib)
+                except ValueError as e:
+                    if ram_first is None:
+                        raise
+                    # P7-N2-4: the RAM step is done and stays done - never reported as "nothing changed"
+                    raise PartialVramChange(f"the RAM tier was shrunk first ({ram_first.get('before_mib')} -> "
+                                            f"{ram_first.get('actual_mib')} MiB) and stays so; then the VRAM change "
+                                            f"was refused: {e}", ram_first) from e
+                if ram_first is not None:
+                    got = {**got, "ram_first": ram_first}
                 self.vram_reserve = reserve_mib
                 cache = f"expert cache {got['expert_cache_mib']} of {got.get('expert_cache_full_mib')} MiB " \
                     if got.get("expert_cache_mib") is not None else ""
@@ -608,8 +683,10 @@ class Service:
                     if err is not None:
                         job["error"] = err
                         self.vram_error = str(err)
+                        self.vram_partial = getattr(err, "ram_first", None)
                     elif out is not None:
                         job["result"] = out
+                        self.vram_partial = None
                     if self.vram_queued is job:         # a newer one stays queued
                         self.vram_queued = None
                     self.vram_cv.notify_all()
@@ -625,7 +702,7 @@ class Service:
                 try:
                     if self._apply_vram(0.2) is None:
                         time.sleep(0.05)
-                except (ValueError, EngineDied) as e:
+                except (ValueError, EngineDied, StaleEngine) as e:
                     with self.vram_cv:
                         self.vram_error = str(e)
                     print(f"[server] warning: queued VRAM reserve not applied ({e})", flush=True)
@@ -650,10 +727,219 @@ class Service:
             yield "ping", None
 
     def vram_state(self) -> dict:
-        """The queued and the last applied resize, for /v1/status."""
+        """The queued and the last applied resize, for /v1/status; `evict`: the engine takes evict= (P7-N2-3D).
+        `prefill_transient` (P7-N2-4R-2A): the prompt path's transient memory as the engine last said it (INFO pf_*
+        words, the pf_ prefix dropped) - the prompt's buffers (lent cache slots or memory of its own), what the optional
+        cuBLAS warm-ups leave free (`warm_floor_mib`), hold now (`warm_inflight_mib`) and did; None from an engine that
+        does not say it."""
+        info = getattr(self.engine, "info", {}) or {}
+        transient = {k[3:]: v for k, v in info.items() if k.startswith("pf_")}
         with self.vram_cv:
-            return {"pending": dict(self.vram_queued) if self.vram_queued is not None else None,
-                    "applied": dict(self.vram_applied) if self.vram_applied else None, "error": self.vram_error}
+            return {"evict": bool(info.get("vram_evict")),
+                    "pending": dict(self.vram_queued) if self.vram_queued is not None else None,
+                    "applied": dict(self.vram_applied) if self.vram_applied else None, "error": self.vram_error,
+                    "partial": dict(self.vram_partial) if self.vram_partial else None,
+                    "prefill_transient": transient or None}
+
+    def engine_id(self) -> str | None:
+        """The running engine process's id (`<pid>.<start number>`), None when none runs or the engine cannot say."""
+        f = getattr(self.engine, "engine_id", None)
+        return f() if callable(f) else None
+
+    def ram(self, budget_mib: int | None, if_idle: bool = False, mid_decode: bool = False, step_mib: int = 0,
+            engine_id: str | None = None, *, reclaim_cache_mib: int = 0) -> dict:
+        """POST /v1/ram: grow or shrink the RAM tier of the experts to `budget_mib` (None: no change, the engine's
+        figures now). Between requests only, the KV cache and the conversations untouched. Applied now when no request
+        runs; otherwise queued as a VRAM resize is (the running requests finish, new ones wait), or with `if_idle`
+        refused at once ({"status": "busy"}) so a background step never holds a request up.
+        `mid_decode`: a shrink applied now, also while a request decodes (at its next decode window end, `step_mib` at
+        most per window end), never queued (_ram_mid). `engine_id`: the engine process the change was meant for (the
+        status's ram.engine_id); another one runs now: StaleEngine, nothing applied - also for a queued change whose
+        engine was replaced before it ran."""
+        if not hasattr(self.engine, "ram") or not (getattr(self.engine, "info", {}) or {}).get("ram_elastic") \
+                and self.loaded():
+            raise ValueError("this engine cannot resize its RAM tier (needs the resident RAM expert mode of an engine "
+                             "that reports ram_elastic=1)")
+        now_id = self.engine_id()
+        if engine_id is not None and self.loaded() and engine_id != now_id:
+            raise StaleEngine(f"the RAM change was meant for engine {engine_id}; engine {now_id} runs now (not applied)")
+        if reclaim_cache_mib:
+            if not self.loaded() or not (getattr(self.engine, "info", {}) or {}).get("ram_cache_reclaim"):
+                raise ValueError("this engine does not support mapped cache reclaim")
+            return self._apply_ram(0, immediate={"resident_budget_mib": None, "engine_id": engine_id,
+                                                  "reclaim_cache_mib": reclaim_cache_mib}) or {
+                "status": "busy", "reason": "a request is running"}
+        if mid_decode:
+            return self._ram_mid(budget_mib, step_mib, engine_id or now_id)
+        mine = {"resident_budget_mib": budget_mib, "engine_id": now_id}
+        with self.ram_cv:
+            if if_idle and self.ram_queued is not None:
+                return {"status": "busy", "reason": "a RAM resize is queued"}
+            replaced = self.ram_queued is not None
+            self.ram_queued = mine
+        out = self._apply_ram(0)
+        if out is not None:
+            return out
+        with self.ram_cv:
+            if self.ram_queued is None:                 # the worker got there first
+                if "error" in mine:
+                    raise mine["error"]
+                if "result" in mine:
+                    return mine["result"]
+                if self.stopping.is_set():
+                    raise EngineDied("the server is stopping")
+                return {"status": "ok", **(self.ram_applied or {})}
+            if if_idle:                                 # a request runs: not queued, nothing waits for it
+                if self.ram_queued is mine:
+                    self.ram_queued = None
+                    self.ram_cv.notify_all()
+                return {"status": "busy", "reason": "a request is running"}
+            if self.ram_worker is None:
+                self.ram_worker = threading.Thread(target=self._ram_worker, daemon=True)
+                self.ram_worker.start()
+            return {"status": "pending", "resident_budget_mib": self.ram_queued["resident_budget_mib"],
+                    "replaced": replaced}
+
+    def _apply_ram(self, wait: float, *, immediate: dict | None = None) -> dict | None:
+        """Apply the queued RAM resize if the turn and the control lines come free within `wait` seconds and no
+        request runs; None otherwise. ValueError carries the engine's refusal."""
+        def take(lock):
+            return lock.acquire(timeout=wait) if wait else lock.acquire(blocking=False)
+        if not take(self.fifo):
+            return None
+        ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
+        if ctl is not None and not take(ctl):
+            self.fifo.release()
+            return None
+        job = None
+        out = None
+        err = None
+        try:
+            with self.status_lock:
+                if self.live_reqs or self.status.get("busy"):
+                    return None
+            with self.ram_cv:
+                if immediate is not None and self.ram_queued is not None:
+                    return {"status": "busy", "reason": "a RAM resize is queued"}
+                job = self.ram_queued if immediate is None else immediate
+            if job is None:
+                return None
+            budget_mib = job["resident_budget_mib"]
+            if not self.loaded():
+                out = {"status": "not loaded", "resident_budget_mib": budget_mib,
+                       "note": "nothing to resize: the model is not loaded"}
+            elif job.get("engine_id") is not None and job["engine_id"] != self.engine_id():
+                # queued for an engine an unload and load replaced meanwhile: never applied to its successor
+                out = {"status": "stale", "resident_budget_mib": budget_mib, "engine_id": job["engine_id"],
+                       "running_engine_id": self.engine_id(), "note": "not applied: the engine it was meant for ended"}
+            elif getattr(self.engine, "asleep", False) is True:   # its process is suspended: never read
+                out = {"status": "asleep", "resident_budget_mib": budget_mib, "note": "not applied while asleep"}
+            elif immediate is not None:
+                return self.engine.ram(None, timeout=4.0, reclaim_cache_mib=job["reclaim_cache_mib"])
+            else:
+                got = self.engine.ram(budget_mib)
+                if got.get("operation") != "query":
+                    print(f"[server] ram: {got.get('operation')} {got.get('before_mib')} -> {got.get('actual_mib')} MiB "
+                          f"(fixed {got.get('ram_fixed_mib')} + dynamic {got.get('ram_dynamic_mib')}, "
+                          f"stranded {got.get('ram_stranded_mib')}, ssd {got.get('ram_ssd_mib')} MiB, "
+                          f"{got.get('steps')} steps, clamped={got.get('clamped')} {got.get('stop')}, "
+                          f"{got.get('elapsed_ms')} ms)", flush=True)
+                out = {"status": "ok", **got}
+            with self.ram_cv:
+                if out.get("status") == "ok" and out.get("operation") != "query":
+                    self.ram_applied = {"resident_budget_mib": budget_mib, "at": int(time.time())}
+                self.ram_error = None
+            return out
+        except Exception as exc:
+            err = exc
+            raise
+        finally:
+            if ctl is not None:
+                ctl.release()
+            self.fifo.release()
+            if job is not None and immediate is None:
+                with self.ram_cv:
+                    if err is not None:
+                        job["error"] = err
+                        self.ram_error = str(err)
+                    elif out is not None:
+                        job["result"] = out
+                    if self.ram_queued is job:          # a newer one stays queued
+                        self.ram_queued = None
+                    self.ram_cv.notify_all()
+
+    def _ram_mid(self, budget_mib: int | None, step_mib: int, engine_id: str | None) -> dict:
+        """A mid-decode shrink (POST /v1/ram with mid_decode): sent at once beside any running request, answered when
+        the engine gave the RAM back (idle: at once; decoding: at its next decode window end, or over several of them
+        with step_mib). Never queued, never waits for the FIFO, never grows."""
+        info = getattr(self.engine, "info", {}) or {}
+        if budget_mib is None:
+            raise ValueError("mid_decode: needs resident_budget_mib (the size to shrink to)")
+        if not hasattr(self.engine, "ram_mid") or (self.loaded() and not info.get("ram_mid")):
+            raise ValueError("this engine cannot shrink its RAM tier mid-decode (needs an engine that reports ram_mid=1)")
+        if not self.loaded():
+            return {"status": "not loaded", "resident_budget_mib": budget_mib,
+                    "note": "nothing to resize: the model is not loaded"}
+        if getattr(self.engine, "asleep", False) is True:   # its process is suspended: never asked
+            return {"status": "asleep", "resident_budget_mib": budget_mib, "note": "not applied while asleep"}
+        busy = bool(self.live_reqs) or bool(self.status.get("busy"))
+        got = self.engine.ram_mid(budget_mib, step_mib, engine_id)
+        if got.get("status") == "ok":
+            print(f"[server] ram mid-decode: {got.get('before_total_mib')} -> {got.get('actual_mib')} MiB "
+                  f"(released {got.get('released_total_mib')} MiB over {got.get('boundaries')} boundaries, "
+                  f"{got.get('decode_boundaries')} mid-decode, pause max {got.get('pause_max_ms')} ms, "
+                  f"total {got.get('total_ms')} ms)", flush=True)
+            with self.ram_cv:
+                self.ram_applied = {"resident_budget_mib": budget_mib, "at": int(time.time()), "mid_decode": True}
+                self.ram_error = None
+        return {**got, "request_running": busy}
+
+    def _ram_worker(self) -> None:
+        """Apply a queued RAM resize at the first gap: the running requests finish, new ones wait (`_ram_gate`)."""
+        try:
+            while not self.stopping.is_set():
+                with self.ram_cv:
+                    if self.ram_queued is None:
+                        self.ram_worker = None
+                        return
+                try:
+                    if self._apply_ram(0.2) is None:
+                        time.sleep(0.05)
+                except (ValueError, EngineDied) as e:
+                    with self.ram_cv:
+                        self.ram_error = str(e)
+                    print(f"[server] warning: queued RAM resize not applied ({e})", flush=True)
+        finally:
+            with self.ram_cv:
+                self.ram_worker = None
+                if self.stopping.is_set():
+                    self.ram_queued = None
+                self.ram_cv.notify_all()
+
+    def _ram_gate(self, cancel):
+        """A request waits here while a RAM resize is queued, with keep-alives; False when it was cancelled."""
+        while True:
+            with self.ram_cv:
+                if self.ram_queued is None:
+                    return True
+                self.ram_cv.wait(timeout=QUEUE_BEAT_S)
+                if self.ram_queued is None:
+                    return True
+            if cancel.is_set():
+                return False
+            yield "ping", None
+
+    def ram_state(self) -> dict:
+        """The engine's RAM tier figures (from INFO or the last RAM reply), with the queued and last applied resize,
+        for /v1/status."""
+        info = getattr(self.engine, "info", {}) or {}
+        figures = {k: v for k, v in info.items() if k.startswith(("ram_", "dxgi_"))}
+        with self.ram_cv:
+            return {"elastic": bool(info.get("ram_elastic")), "mid_decode": bool(info.get("ram_mid")),
+                    "cache_reclaim": bool(info.get("ram_cache_reclaim")),
+                    "engine_id": self.engine_id() if self.loaded() else None, **figures, "last": info.get("ram"),
+                    "pending": dict(self.ram_queued) if self.ram_queued is not None else None,
+                    "applied": dict(self.ram_applied) if self.ram_applied else None, "error": self.ram_error}
 
     def trace(self) -> dict:
         """POST /v1/trace: a flight recorder dump of the running engine (--trace-ring), also while a request
@@ -1245,6 +1531,7 @@ class Service:
             "loaded": self.loaded(), "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
             "auto_load": hasattr(self.engine, "restart") and not self.external_sleep,
             "external_sleep": self.external_sleep,
+            "load_gate": self.load_gate.status(),
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
             "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
@@ -1264,6 +1551,7 @@ class Service:
             "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
                          elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic")),
                          **self.vram_state()),
+            "ram": self.ram_state(),
             "machine": {
                 "at": int(time.time()),
                 "gpu": {"name": name, "used_mib": scaled(hw.get("mem_used"), 2 ** 20),
@@ -1736,6 +2024,8 @@ class Service:
         try:
             try:
                 open_gate = yield from self._vram_gate(cancel)   # a queued VRAM resize goes first
+                if open_gate:
+                    open_gate = yield from self._ram_gate(cancel)   # then a queued RAM resize
             except BaseException:                        # the consumer closed us at a ping: no longer queued
                 with self.status_lock:
                     self.status["queued"] -= 1
@@ -2343,6 +2633,8 @@ class Service:
         try:
             try:
                 open_gate = yield from self._vram_gate(cancel)
+                if open_gate:
+                    open_gate = yield from self._ram_gate(cancel)
             except BaseException:
                 with self.status_lock:
                     self.status["queued"] -= 1

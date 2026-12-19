@@ -305,6 +305,9 @@ private:
     bool xq_across{};
     std::vector<XSwap> xq{};
     int xq_stage{};
+    // Producer writes before ba_join. A failed submission must never reuse the previous event.
+    cudaError_t xq_error{cudaSuccess};
+    bool adapt_failed_{false};   // Latched fail-closed flag after any adaptive CUDA/sync error.
     bool xq_saturated{};
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
     int64_t xq_swapped{};
@@ -320,7 +323,6 @@ private:
     bool xq_unsettled{};
     std::vector<std::pair<int32_t, int32_t>> xq_released{};
     std::vector<std::pair<int32_t, int32_t>> xq_spare_released{};
-    std::vector<uint8_t> xq_copy_ok{};
     bool xq_word_failed{};
     int S{};
     int S_mtp{};
@@ -417,7 +419,7 @@ private:
     double ba_ms{};
     JobRunner ba_thr{};   // queues the adaptive copies beside the windows
     bool ba_job{};
-    /// waits for the adaptive copies the worker is queuing: they read the round (xq) and write its results (xq_copy_ok)
+    /// The worker reads xq and publishes xq_error through the join.
     void ba_join() {
         if (ba_job) ba_thr.join();
         ba_job = false;
@@ -446,11 +448,11 @@ private:
     bool fixed_experts(basalt::core::VerifyHits& h, int dev);
     void res_upload();
     bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
-    void apply_pending(bool wait, bool exchanges = true);
+    bool apply_pending(bool wait, bool exchanges = true);
     void rank_swaps(std::vector<Swap>& swaps, bool across);
     void rank_once(std::vector<Swap>& swaps, size_t room);
     bool adapt();
-    void xq_settle();
+    bool xq_settle();
     bool xq_round(std::vector<Swap>* ranked = nullptr);
     bool xq_advance(bool wait);
     bool xq_drain();
@@ -458,11 +460,38 @@ private:
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     int32_t loan_plan(int64_t live, int64_t& chunk);
     void relend();
-    bool home_given_up(int64_t live, std::string& e);
-    bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
+    /// Where the shrink's given-up experts went (P7-N2-3D): "none" (all had a RAM copy), "ram" (homes), "lean" (homes
+    /// for those leaving the GPU, the prompt loan's from the file) or "ssd" (the model file), why (vram_evict.hpp), how many and their MiB, and the readings the choice was made on.
+    /// What an auto eviction keeps free above the RAM floor, the commit floor and the DXGI allowance (P7-N2-3D).
+    static constexpr int64_t kVramEvictMarginMib = 1024;
+    struct VramEvictOut {
+        std::string to = "none", reason = "none";
+        int64_t experts = 0, leaving_experts = 0;
+        uint64_t bytes = 0, leaving_bytes = 0, ram_budget = 0, commit_avail = 0, dxgi_allowance = 0, pending_free = 0;
+        int64_t retried_stranded = 0;
+        double wait_free_ms = 0;
+        // a growth: the RAM homes of the experts back in slots it freed (`loan`: those of the prompt loan's too)
+        std::string loan_homes = "-";
+        int64_t homes_released = 0;
+        uint64_t homes_freed = 0;
+    };
+    /// The RAM, commit charge and DXGI readings a VRAM change decides on (`need` and `need_leaving` left 0).
+    void vram_evict_readings(basalt::core::VramEvictInputs& in, int64_t margin_mib);
+    bool home_given_up(int64_t live, std::string& e, basalt::core::VramEvict mode = basalt::core::VramEvict::Ram,
+                       int64_t margin_mib = 0, VramEvictOut* out = nullptr);
+    bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr,
+                      const basalt::model::VramChange* change = nullptr);
+    /// `step_mib` > 0: a shrink gives back at most that much now (RAM_MID's stepped shrink); `shrink_only`: a budget
+    /// above the tier is refused before anything waits (RAM_MID never grows).
+    bool ram_command(int64_t budget_mib, std::string& reply, std::string& e, int64_t step_mib = 0,
+                     bool shrink_only = false, int64_t reclaim_cache_mib = 0);
+    std::string ram_words();
+    bool expert_on_gpu(int32_t l, int32_t ex) const;
     int64_t cache_floor_slots();
     int64_t kv_ceiling();
     void kv_ceiling_note();
+    /// P7-N2-4R-2A: the INFO line of the prompt path's transient memory (pf_* words, Gemm::ple_warm_info).
+    void pf_note();
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
@@ -500,7 +529,7 @@ private:
     uint64_t row_hash(int t);
     void enc_command(const std::string& cmd);
     // ---- the solo path: a start without slots runs the verifier's solo windows (qfn_solo.cpp)
-    int64_t pool_headroom() const { return bslot_ss.empty() || turns ? 0 : (int64_t) kGraphHeadroom; }   ///< device memory a pool keeps free for window graphs
+    int64_t pool_headroom() const { return bslot_ss.empty() || turns || o.batch <= 1 ? 0 : (int64_t) kGraphHeadroom; }   ///< device memory a pool keeps free for window graphs
     bool turns{};   ///< the slots exist but their K/V has no batch kernels: each slot's window is a solo window, in turn
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
@@ -535,8 +564,11 @@ private:
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
     bool solo_rule_on_ = false;
+    bool solo_df_rule_on_ = false;   // --exp df_rule=1: cost-aware draft rule for DFlash2 solo windows
     bool solo_skip_on_ = false;   // mtp_skip: a round makes no drafts when the rule expects none to pay
     bool solo_skipped_ = false;   // the last solo round made none (its rows wait in the drafter's store)
+    int64_t vram_reserve_now_ = 0;   // active VRAM reserve (MiB) after dynamic VRAM commands
+    int64_t active_vram_reserve_mib() const { return std::max<int64_t>(o.vram_reserve_mib, vram_reserve_now_); }
     basalt::core::DraftRuleAdapt solo_rule_{};
     basalt::core::DraftRule solo_rule_now_{};   // the rule the last chain ran by
     std::chrono::steady_clock::time_point solo_w0_{};
@@ -575,6 +607,7 @@ private:
     bool probe_adapt(const std::string& cmd, std::string& e);
     bool sleep_cache(bool down, int64_t& slots, std::string& e);
     bool vram_reserve(int64_t mib, int64_t& slots, std::string& e);
+    bool vram_change(const basalt::model::VramChange& c, int64_t& slots, std::string& e, std::string& reply);
     basalt::program::serve::LookupCounts lookup_counts_now() { return lookup_counts(); }
     std::vector<basalt::model::ModelSession::CardExperts> cards_experts();
     std::string info_words();

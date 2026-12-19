@@ -67,6 +67,9 @@ std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations,
 
 /// Remaining portable-registration allowance across the visible adapters. A known exhausted budget is true/0.
 bool host_pin_budget(uint64_t& limit, std::string& why);
+/// This process's DXGI non-local budget and usage on the current CUDA device (platform::nonlocal_memory); false when
+/// the OS reports none (not Windows, or an adapter without a non-local segment).
+bool host_nonlocal_memory(uint64_t& budget, uint64_t& usage);
 /// Page-aligned cuts at whole-object boundaries; no object may span two registrations.
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target);
 const uint8_t* ram_pin_alias(const std::vector<uint64_t>& starts, const std::vector<const uint8_t*>& devices, uint64_t off);

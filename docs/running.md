@@ -177,6 +177,84 @@ wait for it, so steady traffic cannot hold it off. A later POST replaces a queue
 `GET /v1/status` shows `vram.pending` (the queued reserve, or `null`), `vram.applied` and `vram.error` (the engine refused
 the queued one).
 
+In the resident RAM mode the RAM holds only the experts no GPU slot holds, so a shrink must say where the experts it gives
+up go. `"evict"` picks the way (`vram.evict` in `GET /v1/status` says the engine takes it):
+
+- `ram`: every expert given up gets a RAM home (GPU -> RAM), including the slots the prompt loan will overwrite, so no
+  prompt reads the file; refused with a `400` ("nothing changed") when the RAM, the commit charge or the DXGI allowance
+  would be left under its margin (`margin_mib`, default 0).
+- `lean`: RAM homes only for the experts whose slot goes; the loan's are read from the model file by the prompts that
+  overwrite them. Refused when even those do not fit.
+- `ssd`: no RAM home; the experts are read from the model file again, like the SSD remainder. Nothing is copied or
+  written: the slots hold the file's bytes unchanged.
+- `auto` (the default): `ram` when it keeps the margins (`margin_mib`, default 1024), else `lean`, else `ssd`.
+
+The readings are taken after the RAM tier's deferred frees have landed (pending frees never count as free RAM); a
+reading that cannot be taken refuses every RAM home (`ram` and `lean` are a `400`, `auto` takes `ssd`; `evict_reason`
+`ram_unknown`, `commit_unknown` or `dxgi_unknown`), and the SSD way needs none. With
+`"ram_budget_mib": N` the RAM tier is first shrunk to N (shrink only; refused if it would grow) and the VRAM then gives
+its experts to the SSD, in the same gap, so the RAM just given back is never refilled with them; any other `evict` is
+a `400` with it. `"engine_id"` (from `GET /v1/status`) makes the change apply only to that engine: a different one is
+a `409 stale_engine` - so is one while no engine runs (unloaded or ended): it never becomes the reserve a later load
+applies - and a queued change is dropped if the engine was replaced or ended before the gap. Any other field is a
+`400`. When the RAM step of `ram_budget_mib` is done and the VRAM step is then refused, the `400` says so: `"partial":
+true` and `ram_first` (what the RAM step changed - it stays done); the status's `vram.partial` keeps it for a queued
+one.
+
+A growth frees the RAM homes of the experts back in slots below the prompt loan; the loan's own keep theirs (a prompt
+overwrites those slots and reads the experts from RAM) - unless the growth asks `lean` or `ssd`, or `auto` finds the
+RAM, the commit charge or the DXGI allowance under the margin: then every VRAM home goes (the loan's, and those of the
+experts the prompts' loans moved out of the slots, which would otherwise stay a RAM tier outside the budget that `POST
+/v1/ram` cannot give back) and their experts are read from the model file. `{"homes_only": true}` (with no
+`reserve_mib`, `evict`, `margin_mib` or `ram_budget_mib`) hands every VRAM home back and resizes nothing - the expert
+cache keeps its size whatever the free VRAM is, and the reserve is not changed; it needs the model file mapped. The RAM
+command's own regions are not touched. The answer adds `evict` (the way taken), `evict_reason` (`fits`, `asked`, or the shortage that decided: `ram`,
+`commit`, `dxgi`), the experts and MiB given up and homed, the readings, `ram_first` when asked, on a growth the
+experts the refill read from the file, and `loan_homes` (`kept` or `released`), `homes_released`, `homes_freed_mib`
+`homes_only`, `ram_homes_mib` (the homes held after the change, the RAM command's regions included) and the RAM tier's
+figures (`ram_vram_home_mib`, `ram_pending_free_mib`, `ram_stranded_mib`, `dxgi_*`), which also refresh the status's
+`ram`. Without the resident RAM mode `evict` changes nothing.
+
+## Growing and shrinking the RAM tier: `POST /v1/ram`
+
+In the resident RAM mode (`resident-experts`), `POST /v1/ram` with `{"resident_budget_mib": N}` grows the RAM tier
+of the experts to N MiB, or gives it back down to N, between requests; `null` changes nothing and answers the figures.
+A growth adds regions of at most `ram-elastic-region-mib` (default 256) of the hottest experts the SSD serves, one at
+a time: each is allocated (2 MiB-aligned), read, registered with the driver and only then used; a region that fails
+is undone whole and the regions before it stay. Before each, the engine checks the RAM above `ram-reserve-mib` and
+its own DXGI non-local allowance on Windows. A shrink gives whole regions back, coldest first, never below the copy
+the load made; each region is unregistered from the driver at once and a worker thread hands its pages back to the system after (counted as `ram_pending_free_mib` until then; `ram-sync-free` frees them inside the shrink instead), and a growth waits for that worker first. The KV cache and the conversations are not touched. Busy, a resize is queued as for `/v1/vram`
+(`202`); with `"if_idle": true` it is refused at once instead (`409 {"status": "busy"}`). Any other field is
+a `400`. `GET /v1/status` shows `ram`: `elastic`, `mid_decode`, `engine_id`, the fixed, dynamic and stranded MiB (a
+region whose release failed is kept apart, counted and retried), the SSD remainder, `dxgi_budget_mib`,
+`dxgi_usage_mib`, `dxgi_allowance_mib`, and the last reply's step times.
+
+**A shrink while a request decodes** (`"mid_decode": true`, an engine with `ram.mid_decode`): the shrink is not
+queued behind the running request. The engine applies it at the next decode window end - after the window's tokens
+went out and the next window's drafts were made, with the same drain as between requests (the adaptive swaps, the
+verifier's commit, the GPU, the read-ahead) - or at once when idle, and the request decodes on with its KV cache.
+`"step_mib": S` gives back at most S MiB per window end (whole regions, at least one), the rest at the following ones, so each stop
+stays short; idle, the rest goes at once. The answer comes when the size is reached: `boundaries`,
+`decode_boundaries`, `pause_ms` / `pause_max_ms` / `pause_sum_ms` (the decode stood still that long), `wait_ms` (the
+ask to the first boundary), `total_ms`, `released_total_mib`, and the figures above. It never grows (a budget above the
+tier is a `400`); a newer shrink replaces one not finished (`409 {"status": "superseded"}`); no answer within 120 s is
+a `504` (the ask stays with the engine). `"engine_id"` (from the status) names the engine process a change is meant
+for: once an unload and a load replaced it, the change is refused (`409`, `stale_engine`), and a change queued before
+that is dropped, never applied to the successor. On the engine's stdin the shrink is `RAM_MID <mib> [step=<mib>]
+[id=<n>]`, read beside a running request like `STOP`; its answers are `RAM_MID status=step|ok|error|superseded|cancelled
+id=<n> ...` lines.
+
+## Loads only through a supervisor: `autoload: false`
+
+With the server option `autoload: false` (`--no-autoload`) the server never starts a load by itself: there is no
+startup load, and a request, a model swap or a wake that would load answers `503` before anything is allocated.
+`POST /load` (`/v1/load`, `/models/load`) loads only with a token in the `X-Basalt-Load-Token` header:
+`<seq>.<expires>.<hmac>`, HMAC-SHA256 of `<seq>.<expires>` under the key given to the server in the
+`BASALT_LOAD_TOKEN_KEY` environment variable (hex, at least 16 bytes). `seq` must grow from one token to the next
+and `expires` (Unix seconds) be at most 300 s ahead; a missing, malformed, forged, expired, used or older token is a
+`403`, and without a key every token is. `GET /v1/status` shows `load_gate`. The default (`autoload: true`) loads
+on demand as before and asks for no token.
+
 ## Flight recorder: `POST /v1/trace`
 
 With `--trace-ring`, the engine keeps its last seconds of trace events in RAM. `POST /v1/trace` with a JSON body (`{}`;

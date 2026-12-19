@@ -237,8 +237,30 @@ int drop_view_cases() {
     std::printf("drop view %-58s -> %s%s\n", "null base", null_ok ? "ok" : "refused", null_ok ? "" : "   <-- WRONG");
     fail |= !null_ok;
 #if defined(_WIN32)
+    const uint64_t pg = system_page_size();
+    const volatile uint8_t* touch = base;
+    (void) touch[0];
+    (void) touch[pg];
+    const bool locked = VirtualLock((void*) base, (SIZE_T) pg) != FALSE;
+    ram_guard_reclaim_view(base, bytes);
+    const auto wrong_view = reclaim_mapped_pages(base + pg, pg);
+    const auto reclaimed = reclaim_mapped_pages(base, pg);
+    ram_guard_reclaim_view(nullptr, 0);
+    const auto withdrawn = reclaim_mapped_pages(base, pg);
+    PSAPI_WORKING_SET_EX_INFORMATION observed[2]{};
+    observed[0].VirtualAddress = (void*) base;
+    observed[1].VirtualAddress = (void*) (base + pg);
+    const bool known = QueryWorkingSetEx(GetCurrentProcess(), observed, sizeof observed) != FALSE;
+    const bool selected = mapped_reclaim_supported() && locked && known && observed[0].VirtualAttributes.Valid &&
+                          observed[0].VirtualAttributes.Locked && !observed[1].VirtualAttributes.Valid &&
+                          !wrong_view.offered_bytes && !withdrawn.offered_bytes && reclaimed.offered_bytes == pg &&
+                          reclaimed.scanned_bytes == pg * 2 && intact();
+    std::printf("bounded mapped reclaim skips locked pages: %s\n", selected ? "OK" : "FAILED");
+    fail |= !selected;
+    if (locked) VirtualUnlock((void*) base, (SIZE_T) pg);
     UnmapViewOfFile((void*) base);
 #else
+    fail |= mapped_reclaim_supported() || reclaim_mapped_pages(base, 4096).offered_bytes != 0;
     munmap((void*) base, (size_t) bytes);
 #endif
     std::error_code ec;

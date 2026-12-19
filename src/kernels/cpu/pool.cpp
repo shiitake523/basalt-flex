@@ -373,7 +373,7 @@ void ExpertPool::warm_work(void* ctx, int, int, const std::atomic<bool>& stop) {
                 return;
             }
             const uint32_t end = (std::min)(n, o + 4096);
-            for (uint32_t q = o; q < end; q += 64) acc += *(const volatile uint64_t*) (p + q);
+            for (uint32_t q = o; q < end; q += 64) acc += *(const volatile uint8_t*) (p + q);
         }
     }
     pool.warm_sink_.fetch_add(acc, std::memory_order_relaxed);
@@ -507,7 +507,7 @@ void ExpertPool::prefetch_until_ready(int e, const uint8_t* p, size_t bytes) con
     // already over: a software prefetch is a hint the core drops when its miss queue is full (on Zen 5 most of these were)
     uint64_t acc = 0;
     for (size_t o = 0; o < bytes; o += 64) {
-        acc += *(const volatile uint64_t*) ((const char*) p + o);
+        acc += *(const volatile uint8_t*) ((const char*) p + o);
         if ((o & 4095) == 4032 && fused_[(size_t) e].ready.load(std::memory_order_relaxed) != 0) break;
     }
     warm_sink_.fetch_add(acc, std::memory_order_relaxed);

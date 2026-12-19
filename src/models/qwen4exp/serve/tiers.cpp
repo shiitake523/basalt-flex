@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/tiers.cpp - tiers operations for the persistent engine.
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "adapt_ops.hpp"
 #include "qfn_engine.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -50,53 +51,19 @@ template <class Swap, class CopyBack, class Wait>
 bool resident_spare_swaps(basalt::core::FileExpertSource& src, const std::vector<int32_t>& host_res, int64_t n_expert,
                           std::vector<Swap>& swaps, CopyBack&& copy_back, Wait&& wait,
                           std::vector<std::pair<int32_t, int32_t>>& released) {
-    if (!src.complement_ready() || swaps.empty()) return true;
-    const size_t rel0 = released.size();
-    struct Home { int32_t layer, out; uint64_t off; };
-    std::vector<Home> homes;
-    std::vector<Swap> kept;
-    kept.reserve(swaps.size());
-    for (const Swap& s : swaps) {
-        if (!src.has_resident(s.layer, s.in) || src.has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
-        const int32_t slot = host_res[(size_t) s.layer * (size_t) n_expert + (size_t) s.out];
-        if (slot < 0) continue;
-        uint64_t off = 0;
-        uint8_t* dst = src.spare_take(s.layer, off);
-        if (dst == nullptr) continue;
-        if (!copy_back(s.layer, slot, dst)) {
-            basalt::log::error("basalt serve", "adaptive spare copy failed at layer %d slot %d (%s)",
-                               (int) s.layer, (int) slot, cudaGetErrorString(cudaPeekAtLastError()));
-            (void) wait();
-            src.spare_return(s.layer, off);
-            for (const Home& h : homes) src.spare_return(h.layer, h.off);
-            released.resize(rel0);
-            return false;
-        }
-        homes.push_back({s.layer, s.out, off});
-        released.emplace_back(s.layer, s.in);
-        kept.push_back(s);
-    }
-    if (!homes.empty()) {
-        if (!wait()) {
-            basalt::log::error("basalt serve", "adaptive spare wait failed (%s)",
-                               cudaGetErrorString(cudaPeekAtLastError()));
-            for (const Home& h : homes) src.spare_return(h.layer, h.off);
-            released.resize(rel0);
-            return false;
-        }
-        for (size_t hi = 0; hi < homes.size(); ++hi) {
-            const Home& h = homes[hi];
-            if (!src.spare_land(h.layer, h.out, h.off)) {
+    return resident_spare_swaps_checked(
+        src, host_res, n_expert, swaps, std::forward<CopyBack>(copy_back), std::forward<Wait>(wait), released,
+        [](const char* stage, int32_t a, int32_t b) {
+            if (std::strcmp(stage, "copy_back") == 0)
+                basalt::log::error("basalt serve", "adaptive spare copy failed at layer %d slot %d (%s)",
+                                   (int) a, (int) b, cudaGetErrorString(cudaPeekAtLastError()));
+            else if (std::strcmp(stage, "wait") == 0)
+                basalt::log::error("basalt serve", "adaptive spare wait failed (%s)",
+                                   cudaGetErrorString(cudaPeekAtLastError()));
+            else
                 basalt::log::error("basalt serve", "adaptive spare land failed at layer %d expert %d",
-                                   (int) h.layer, (int) h.out);
-                for (size_t hj = hi; hj < homes.size(); ++hj) src.spare_return(homes[hj].layer, homes[hj].off);
-                released.resize(rel0);
-                return false;
-            }
-        }
-    }
-    swaps.swap(kept);
-    return true;
+                                   (int) a, (int) b);
+        });
 }
 
 // a layer split's later stages keep a copy of the residency table on their devices, and swap on their own
@@ -132,7 +99,8 @@ bool QfnEngine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
     return true;
 }
 
-void QfnEngine::apply_pending(bool wait, bool exchanges) {
+bool QfnEngine::apply_pending(bool wait, bool exchanges) {
+    if (adapt_failed_) return false;
     if (peer.valid()) {
         if (!wait) peer.apply_pending(wait);
         else if (peer_landing) { peer.apply_pending(true); peer_landing = false; }
@@ -145,15 +113,31 @@ void QfnEngine::apply_pending(bool wait, bool exchanges) {
         else if (xlanding[q]) { x.apply_pending(true); xlanding[q] = 0; }
         else if (x.has_pending()) { x.issue_pending(true); xlanding[q] = 1; }
     }
-    if (pending.empty()) return;
+    if (pending.empty()) return true;
     if (wait) {
-        if (!sync_event(adapt_ev, "adaptive tier sync")) return;
-    } else if (cudaEventQuery(adapt_ev) != cudaSuccess) return;
+        if (!sync_event(adapt_ev, "adaptive tier sync")) { adapt_failed_ = true; return false; }
+    } else {
+        const cudaError_t q = cudaEventQuery(adapt_ev);
+        if (q == cudaErrorNotReady) return true;
+        if (q != cudaSuccess) {
+            basalt::log::error("basalt serve", "adaptive tier query: %s", cudaGetErrorString(q));
+            adapt_failed_ = true;
+            return false;
+        }
+    }
     for (auto& st : stages)
         if (st->adapt_live) {
             if (wait) {
-                if (!sync_event(st->adapt_ev, "adaptive stage sync")) return;
-            } else if (cudaEventQuery(st->adapt_ev) != cudaSuccess) return;
+                if (!sync_event(st->adapt_ev, "adaptive stage sync")) { adapt_failed_ = true; return false; }
+            } else {
+                const cudaError_t q = cudaEventQuery(st->adapt_ev);
+                if (q == cudaErrorNotReady) return true;
+                if (q != cudaSuccess) {
+                    basalt::log::error("basalt serve", "adaptive stage query: %s", cudaGetErrorString(q));
+                    adapt_failed_ = true;
+                    return false;
+                }
+            }
         }
     for (auto& st : stages) st->adapt_live = false;
     if (exchanges) src.commit_exchanges();   // the resident RAM mode: the evicted experts take their places in RAM
@@ -172,6 +156,7 @@ void QfnEngine::apply_pending(bool wait, bool exchanges) {
             basalt::log::warn("basalt serve", "%s", perr.c_str());
     }
     promoted.clear();
+    return true;
 }
 
 void QfnEngine::rank_swaps(std::vector<Swap>& swaps, bool across) {
@@ -281,6 +266,7 @@ void QfnEngine::rank_once(std::vector<Swap>& swaps, size_t room) {
 }
 
 bool QfnEngine::adapt() {
+    if (adapt_failed_) return false;
     if (!pending.empty()) return true;   // the previous swaps are still in flight
     std::vector<Swap> swaps;
     rank_swaps(swaps, false);
@@ -306,7 +292,10 @@ bool QfnEngine::adapt() {
             ok = cudaStreamSynchronize(adapt_stream) == cudaSuccess && ok;
         return ok;
     };
-    if (!resident_spare_swaps(src, host_res, g.n_expert, swaps, copy_back, wait_copies, pending_spare)) return false;
+    if (!resident_spare_swaps(src, host_res, g.n_expert, swaps, copy_back, wait_copies, pending_spare)) {
+        adapt_failed_ = true;
+        return false;
+    }
     bool main_live = false;
     for (const Swap& s : swaps) {
         const size_t in = (size_t) s.layer * g.n_expert + s.in, out = (size_t) s.layer * g.n_expert + s.out;
@@ -321,14 +310,15 @@ bool QfnEngine::adapt() {
                             cudaMemcpyHostToDevice, gs ? gs->adapt_stream : adapt_stream) != cudaSuccess) {
             basalt::log::error("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
                          (int) s.layer, (int) slot, cudaGetErrorString(cudaGetLastError()));
+            adapt_failed_ = true;
             if (main_live || !pending.empty()) {
                 const basalt::core::OnDevice on0(0);
-                cudaEventRecord(adapt_ev, adapt_stream);
+                (void) cudaEventRecord(adapt_ev, adapt_stream);
             }
             for (auto& st : stages)
                 if (st->adapt_live) {
                     const basalt::core::OnDevice ons(st->dev);
-                    cudaEventRecord(st->adapt_ev, st->adapt_stream);
+                    (void) cudaEventRecord(st->adapt_ev, st->adapt_stream);
                 }
             return false;
         }
@@ -339,12 +329,24 @@ bool QfnEngine::adapt() {
         pending.emplace_back((int32_t) in, slot);      // resident once the copy has landed
         if (peer.valid() && peer.has(s.layer, s.in)) promoted.push_back({s.layer, s.in, s.out});
     }
-    if (!swaps.empty()) cudaEventRecord(adapt_ev, adapt_stream);
+    if (!swaps.empty()) {
+        const cudaError_t ev_err = cudaEventRecord(adapt_ev, adapt_stream);
+        if (ev_err != cudaSuccess) {
+            basalt::log::error("basalt serve", "adaptive swap event record failed: %s", cudaGetErrorString(ev_err));
+            adapt_failed_ = true;
+            return false;
+        }
+    }
     (void) main_live;
     for (auto& st : stages)
         if (st->adapt_live) {
             const basalt::core::OnDevice on(st->dev);
-            cudaEventRecord(st->adapt_ev, st->adapt_stream);
+            const cudaError_t ev_err = cudaEventRecord(st->adapt_ev, st->adapt_stream);
+            if (ev_err != cudaSuccess) {
+                basalt::log::error("basalt serve", "adaptive stage event record failed: %s", cudaGetErrorString(ev_err));
+                adapt_failed_ = true;
+                return false;
+            }
         }
     // the routing counted since the start (each count adds up to 1 / (1 - --adapt-decay) over its decays: the
     // sum is proportional to the routing itself) - only with --expert-profile-save, else `heat` is empty
@@ -355,6 +357,7 @@ bool QfnEngine::adapt() {
         std::string perr;
         if (!adapt_peers(r0, perr)) {
             basalt::log::error("basalt serve", "%s", perr.c_str());
+            adapt_failed_ = true;
             return false;
         }
     }
@@ -362,20 +365,26 @@ bool QfnEngine::adapt() {
     return true;
 }
 
-void QfnEngine::xq_settle() {
-    if (!xq_unsettled) return;
-    (void) sync_event(adapt_ev, "adaptive settle sync");
+bool QfnEngine::xq_settle() {
+    if (adapt_failed_) return false;
+    if (!xq_unsettled) return true;
+    if (!sync_event(adapt_ev, "adaptive settle sync")) {
+        adapt_failed_ = true;
+        return false;
+    }
     for (const auto& [l, e] : xq_spare_released) src.spare_release(l, e);
     xq_spare_released.clear();
     for (const auto& [l, e] : xq_released) srcp->release(l, e);
     xq_released.clear();
     res_upload();
     xq_unsettled = false;
+    return true;
 }
 
 // `ranked`: the round's ranking already made (rank_swaps reads nothing xq_settle changes)
 bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
-    xq_settle();
+    if (adapt_failed_) return false;
+    if (!xq_settle()) return false;
     std::vector<Swap> swaps;
     if (ranked != nullptr) swaps.swap(*ranked);
     else rank_swaps(swaps, xq_across);
@@ -422,8 +431,11 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
                                 cudaMemcpyDeviceToHost, adapt_stream) != cudaSuccess) {
                 basalt::log::error("basalt serve", "an eviction copy failed (layer %d, slot %d): %s",
                              (int) s.lout, (int) slot, cudaGetErrorString(cudaGetLastError()));
-                (void) cudaStreamSynchronize(adapt_stream);
-                src.spare_return(s.lout, off);
+                adapt_failed_ = true;
+                if (cudaStreamSynchronize(adapt_stream) == cudaSuccess)
+                    src.spare_return(s.lout, off);
+                else
+                    basalt::log::error("basalt serve", "eviction rollback sync failed: retaining spare slot fail-closed");
                 return false;
             }
         }
@@ -434,10 +446,14 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
     };
     auto rollback_xq = [&]() {
         if (xq.empty()) return;
-        (void) cudaStreamSynchronize(adapt_stream);
-        for (const XSwap& x : xq)
-            if (x.xchg) src.spare_return(x.lout, x.off);
-        xq.clear();
+        const bool synced = rollback_spares_fail_closed(
+            xq,
+            [&]() { return cudaStreamSynchronize(adapt_stream) == cudaSuccess; },
+            [&](int32_t lout, uint64_t off) { src.spare_return(lout, off); });
+        if (!synced) {
+            adapt_failed_ = true;
+            basalt::log::error("basalt serve", "adaptive rollback sync failed: retaining spare slots fail-closed");
+        }
     };
     const size_t n_base = std::min(swaps.size(), base);
     for (size_t i = 0; i < n_base; ++i)
@@ -454,6 +470,7 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
         std::string perr;
         if (!adapt_peers(r0, perr)) {
             basalt::log::error("basalt serve", "%s", perr.c_str());
+            adapt_failed_ = true;
             rollback_xq();
             return false;
         }
@@ -473,7 +490,14 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
     xq_swapped += (int64_t) xq.size();
     xq_noplace += (int64_t) n_noplace;
     if (!xq.empty()) {
-        cudaEventRecord(adapt_ev, adapt_stream);
+        xq_error = cudaEventRecord(adapt_ev, adapt_stream);
+        if (xq_error != cudaSuccess) {
+            basalt::log::error("basalt serve", "eviction event: %s", cudaGetErrorString(xq_error));
+            adapt_failed_ = true;
+            rollback_xq();
+            xq_stage = 0;
+            return false;
+        }
         xq_stage = 1;
     }
     for (float& v : drive.d.usage) v *= fast_decay;
@@ -482,11 +506,21 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
 
 // `wait`: step (3) waits for the copies even with the landed words (the batch windows, a drain)
 bool QfnEngine::xq_advance(bool wait) {
+    if (adapt_failed_) return false;
     if (xq_stage == 0) return true;
     ba_join();   // the round's copies may still be queuing on the worker; this step reads and clears what they write
     if (xq_stage == 2) ver.flush_post_launch();
+    if (adapt_failed_ || xq_error != cudaSuccess) {
+        adapt_failed_ = true;
+        (void) cudaStreamSynchronize(adapt_stream);
+        basalt::log::error("basalt serve", "adaptive submission failed: %s", cudaGetErrorString(xq_error));
+        return false;
+    }
     const bool nowait = xq_stage == 2 && xq_words && !wait && !xq_word_failed;
-    if (!nowait && !sync_event(adapt_ev, "adaptive advance sync")) return false;
+    if (!nowait && !sync_event(adapt_ev, "adaptive advance sync")) {
+        adapt_failed_ = true;
+        return false;
+    }
     if (xq_stage == 1) {
         for (size_t i = 0; i < xq.size(); ++i) {
             const XSwap& x = xq[i];
@@ -496,6 +530,7 @@ bool QfnEngine::xq_advance(bool wait) {
             else if (x.xchg && !src.spare_land(x.lout, x.out, x.off)) {
                 basalt::log::error("basalt serve", "an evicted expert has no RAM place (layer %d, expert %d)",
                              (int) x.lout, (int) x.out);
+                adapt_failed_ = true;
                 for (size_t j = i; j < xq.size(); ++j)
                     if (xq[j].xchg) src.spare_return(xq[j].lout, xq[j].off);
                 res_upload();
@@ -517,6 +552,7 @@ bool QfnEngine::xq_advance(bool wait) {
             if (x.p2p) {
                 if (!peer.copy_to(x.layer, x.in, xcache.device_slot(x.slot), adapt_stream, perr)) {
                     basalt::log::error("basalt serve", "%s", perr.c_str());
+                    adapt_failed_ = true;
                     return false;
                 }
                 p2p = true;
@@ -524,7 +560,14 @@ bool QfnEngine::xq_advance(bool wait) {
             }
             deferred = true;
         }
-        if (p2p) cudaEventRecord(p2p_ev, adapt_stream);
+        if (p2p) {
+            xq_error = cudaEventRecord(p2p_ev, adapt_stream);
+            if (xq_error != cudaSuccess) {
+                basalt::log::error("basalt serve", "adaptive p2p event record failed: %s", cudaGetErrorString(xq_error));
+                adapt_failed_ = true;
+                return false;
+            }
+        }
         const uint32_t* pw = nullptr;   // this round's landed words and number
         // the landed words let a window use a swapped-in expert on the GPU the moment its own copy lands, which
         // rounds differently from the CPU's: off, a swap's experts are used only from the step that lands them
@@ -542,11 +585,11 @@ bool QfnEngine::xq_advance(bool wait) {
             if (cudaMemcpyAsync(ver.landed_words(), w, (size_t) g.n_layers * 4, cudaMemcpyHostToDevice, adapt_stream) !=
                 cudaSuccess) {
                 basalt::log::error("basalt serve", "the landed words' copy failed: %s", cudaGetErrorString(cudaGetLastError()));
+                adapt_failed_ = true;
                 return false;
             }
             pw = w;
         }
-        xq_copy_ok.assign(xq.size(), 1);
         xq_word_failed = false;
         if (deferred) {   // the RAM copies are queued once the next window is launched, and run beside it
             auto copies = [this, pw] {
@@ -559,12 +602,10 @@ bool QfnEngine::xq_advance(bool wait) {
                     const uint32_t idx = ord[k];
                     const XSwap& x = xq[idx];
                     const uint8_t* b = srcp->blob(x.layer, x.in);
-                    if (b == nullptr || cudaMemcpyAsync(xcache.device_slot(x.slot), b, (size_t) lay2.blob_bytes(x.layer),
-                                                        cudaMemcpyHostToDevice, adapt_stream) != cudaSuccess) {
-                        xq_copy_ok[idx] = 0;
-                        basalt::log::warn("basalt serve", "adaptive swap copy failed (layer %d, slot %d): %s",
-                                     (int) x.layer, (int) x.slot, cudaGetErrorString(cudaGetLastError()));
-                    }
+                    xq_error = b == nullptr ? cudaErrorInvalidValue :
+                        cudaMemcpyAsync(xcache.device_slot(x.slot), b, (size_t) lay2.blob_bytes(x.layer),
+                                        cudaMemcpyHostToDevice, adapt_stream);
+                    if (xq_error != cudaSuccess) return;
                     if (pw != nullptr && (k + 1 == ord.size() || xq[ord[k + 1]].layer != x.layer) &&
                         cudaMemcpyAsync(ver.landed_words() + x.layer, pw + g.n_layers, 4, cudaMemcpyHostToDevice,
                                         adapt_stream) != cudaSuccess) {
@@ -573,18 +614,30 @@ bool QfnEngine::xq_advance(bool wait) {
                                      cudaGetErrorString(cudaGetLastError()));
                     }
                 }
-                cudaEventRecord(adapt_ev, adapt_stream);
-                (void) cudaStreamQuery(adapt_stream);
+                xq_error = cudaEventRecord(adapt_ev, adapt_stream);
             };
-            // a copy from pageable RAM holds the calling thread until the copy runs, and a window launched ahead of it
-            // waits for that thread to serve its rings: such a round's copies are queued here, before the window
-            if (std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) { return x.p2p || srcp->pinned(x.layer, x.in); }))
+            // a copy from pageable RAM holds the calling thread until the copy runs; under batch_adapt, round_begin
+            // hands post_launch to the dedicated background worker (ba_thr), so pageable SSD copies do not stall the
+            // decode thread or layer-0 rings
+            static const bool bg_all = basalt::core::exp_flag("adapt_bg_all", 1) != 0;
+            if ((batch_adapt && bg_all) ||
+                std::all_of(xq.begin(), xq.end(), [&](const XSwap& x) { return x.p2p || srcp->pinned(x.layer, x.in); }))
                 ver.set_post_launch(std::move(copies));
-            else
+            else {
                 copies();
+                if (xq_error != cudaSuccess) {
+                    basalt::log::error("basalt serve", "adaptive copy submission failed: %s", cudaGetErrorString(xq_error));
+                    adapt_failed_ = true;
+                    return false;
+                }
+            }
         } else {
-            cudaEventRecord(adapt_ev, adapt_stream);
-            (void) cudaStreamQuery(adapt_stream);
+            xq_error = cudaEventRecord(adapt_ev, adapt_stream);
+            if (xq_error != cudaSuccess) {
+                basalt::log::error("basalt serve", "adaptive event record failed: %s", cudaGetErrorString(xq_error));
+                adapt_failed_ = true;
+                return false;
+            }
         }
         xq_stage = 2;
         return true;
@@ -592,11 +645,12 @@ bool QfnEngine::xq_advance(bool wait) {
     // with the landed words the incoming experts are resident from the next window on while their copies land:
     // its gate/up launches wait for them, and what needs them done waits in xq_settle
     if (nowait && std::any_of(xq.begin(), xq.end(), [](const XSwap& x) { return x.p2p; }))
-        if (!sync_event(p2p_ev, "adaptive p2p sync")) return false;   // a promotion's peer slot is refilled below
+        if (!sync_event(p2p_ev, "adaptive p2p sync")) {
+            adapt_failed_ = true;
+            return false;
+        }   // a promotion's peer slot is refilled below
     for (size_t i = 0; i < xq.size(); ++i) {
         const XSwap& x = xq[i];
-        const bool ok = i >= xq_copy_ok.size() || xq_copy_ok[i] != 0;
-        if (!ok) continue;
         host_res[(size_t) x.layer * g.n_expert + x.in] = x.slot;
         if (x.xchg && !x.p2p) {
             if (nowait) xq_spare_released.emplace_back(x.layer, x.in);
@@ -609,6 +663,7 @@ bool QfnEngine::xq_advance(bool wait) {
         std::string perr;
         if (!ver.landed_need(xq_no, perr)) {
             basalt::log::error("basalt serve", "%s", perr.c_str());
+            adapt_failed_ = true;
             return false;
         }
         xq_unsettled = true;
@@ -617,23 +672,22 @@ bool QfnEngine::xq_advance(bool wait) {
     }
     for (size_t i = 0; i < xq.size(); ++i) {   // a promoted expert's peer slot takes the one CUDA0 gave up, from any layer
         const XSwap& x = xq[i];
-        if (!x.promo || (i < xq_copy_ok.size() && xq_copy_ok[i] == 0)) continue;
+        if (!x.promo) continue;
         std::string perr;
         if (!peer.reassign(x.layer, x.in, x.lout, x.out, srcp->blob(x.lout, x.out), perr))
             basalt::log::warn("basalt serve", "%s", perr.c_str());
     }
     xq.clear();
-    xq_copy_ok.clear();
     xq_word_failed = false;
     xq_stage = 0;
     return true;
 }
 
 bool QfnEngine::xq_drain() {
+    if (adapt_failed_) return false;
     while (xq_stage != 0)
         if (!xq_advance(true)) return false;
-    xq_settle();
-    return true;
+    return xq_settle();
 }
 
 int QfnEngine::init_tiers() {

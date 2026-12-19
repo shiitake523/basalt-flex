@@ -139,6 +139,84 @@ int run() {
     require(src.homes_take({{0, 2}}, err, none), "take after the reserve is lifted: " + err);
     src.homes_abort();
     require(src.homes_bytes() == before && !src.has_resident(0, 2), "an aborted take left a region or a place");
+
+    // P7-N2-3D, GPU -> SSD: an expert a slot gives up with no RAM home is read from the model file again.  The slot
+    // holds the file's bytes unchanged, so nothing is written anywhere; the places do not move (no take).
+    require(src.file_mapped(), "the model file is mapped");
+    const auto file_size = std::filesystem::file_size(dir.path / "experts.bin");
+    const auto file_time = std::filesystem::last_write_time(dir.path / "experts.bin");
+    const uint64_t gen0 = src.places_generation(), homes0 = src.homes_bytes();
+    std::string why;
+    require(src.check_places(why), "places before: " + why);
+    int checked = 0;
+    for (int32_t l = 0; l < layers; ++l)
+        for (int32_t e = 0; e < held; ++e) {
+            if (src.has_resident(l, e)) continue;
+            const int32_t slot = cache.slot_of(l, e);
+            require(slot >= 0, "a cache expert has no slot");
+            const int64_t reads0 = src.file_reads();
+            const uint8_t* b = src.blob(l, e);
+            require(b != nullptr && src.equals_file(l, e, b) && src.file_reads() == reads0 + 1,
+                    "an expert with no RAM copy is served from the file");
+            require(src.resident_blob(l, e) == nullptr && !src.pinned(l, e), "no RAM copy, not page-locked");
+            require(cache.verify_slot(slot, b, err, (int64_t) blob), "the slot holds the file's bytes: " + err);
+            if (++checked % 7 == 0) {   // a refill from the file (VRAM grows back): pageable source, same bytes
+                require(cache.fill_slot_queued(slot, b, err, (int64_t) blob) && cache.sync_queued(err), "refill: " + err);
+                require(cache.verify_slot(slot, src.blob(l, e), err, (int64_t) blob), "refilled bytes: " + err);
+            }
+        }
+    require(checked > 50, "the cache's experts without a RAM copy were checked");
+    // a refused take (the RAM short) changes nothing: the shrink then goes the SSD way or is refused
+    src.set_homes_reserve(~0ull >> 1);
+    require(!src.homes_take({{0, 3}, {1, 4}}, err, none), "a take over the budget is refused");
+    src.set_homes_reserve(0);
+    require(src.places_generation() == gen0 && src.homes_bytes() == homes0 && src.check_places(why),
+            "the SSD way moved no place: " + why);
+    require(std::filesystem::file_size(dir.path / "experts.bin") == file_size &&
+                std::filesystem::last_write_time(dir.path / "experts.bin") == file_time,
+            "the model file was not written");
+
+    // P7-N2-3D: every VRAM home released at once (in a slot or not): the experts read the file again, the regions go
+    {
+        require(src.homes_bytes() > 0, "the survivors' homes are still held");
+        // an exchange in flight: nothing is released
+        std::vector<uint8_t> blob61(src.blob(0, 61), src.blob(0, 61) + blob);
+        std::copy(blob61.begin(), blob61.end(), src.exchange_buffer(2));
+        require(src.stage_exchange(0, 60, 61, 2), "third stage_exchange");
+        const uint64_t g1 = src.places_generation(), h1 = src.homes_bytes();
+        require(src.homes_release_vram() == 0 && src.places_generation() == g1 && src.homes_bytes() == h1,
+                "released with a swap staged");
+        require(src.commit_exchanges() == 1, "third commit_exchanges");
+        std::vector<std::pair<int32_t, int32_t>> more;
+        for (int32_t l = 0; l < layers && more.size() < 40; ++l)
+            for (int32_t e = 0; e < held && more.size() < 40; ++e)
+                if (!src.has_resident(l, e)) more.emplace_back(l, e);
+        require(more.size() == 40, "experts without a RAM copy");
+        std::vector<uint8_t*> d2;
+        require(src.homes_take(more, err, d2), "homes_take: " + err);
+        for (size_t k = 0; k < more.size(); ++k)
+            std::copy(src.blob(more[k].first, more[k].second), src.blob(more[k].first, more[k].second) + blob, d2[k]);
+        src.homes_commit();
+        require(src.has_resident(more[0].first, more[0].second), "the homes were taken");
+        const uint64_t fixed_resident = src.fixed_resident_bytes();
+        const uint64_t g2 = src.places_generation();
+        const size_t n_rel = src.homes_release_vram();
+        require(n_rel == more.size() + keep.size() && src.places_generation() == g2 + 1, "every VRAM home released");
+        require(src.homes_reclaim() > 0 && src.homes_bytes() == 0, "the regions were returned");
+        require(src.fixed_resident_bytes() == fixed_resident && src.has_resident(0, 61), "the compact copy was kept");
+        for (const auto& [l, e] : more) {
+            const int64_t reads0 = src.file_reads();
+            const uint8_t* bp = src.blob(l, e);
+            require(!src.has_resident(l, e) && bp != nullptr && src.equals_file(l, e, bp) &&
+                        src.file_reads() == reads0 + 1,
+                    "a released expert is read from the file");
+        }
+        require(src.check_places(why), "places after the release: " + why);
+        require(src.homes_release_vram() == 0, "nothing left to release");
+        require(std::filesystem::file_size(dir.path / "experts.bin") == file_size &&
+                    std::filesystem::last_write_time(dir.path / "experts.bin") == file_time,
+                "the model file was not written by the release");
+    }
     return 0;
 }
 

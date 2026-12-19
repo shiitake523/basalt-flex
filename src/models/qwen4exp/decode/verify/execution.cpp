@@ -31,6 +31,75 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+void Verifier::ple_async_start(basalt::kernels::PleTable* table, const uint32_t* rows, size_t n) {
+    std::string ignored;
+    (void) ple_async_join(ignored);
+    if (!ple_bg_.th.joinable()) {
+        ple_bg_.th = std::thread([this] {
+            std::unique_lock<std::mutex> lk(ple_bg_.mu);
+            for (;;) {
+                ple_bg_.cv.wait(lk, [this] { return ple_bg_.has || ple_bg_.stop; });
+                if (!ple_bg_.has) return;
+                basalt::kernels::PleTable* tbl = ple_bg_.table;
+                const uint32_t* r = ple_bg_.rows;
+                const size_t cnt = ple_bg_.n;
+                float* dst = ple_bg_.dst;
+                volatile uint32_t* fl = ple_bg_.flag;
+                ple_bg_.has = false;
+                lk.unlock();
+                std::string e;
+                tbl->prefetch_batch(r, cnt);
+                const bool ok = tbl->gather_batch(r, cnt, dst, e);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                basalt::platform::store_fence();
+                *fl = 1;
+                ple_bg_.ok = ok;
+                ple_bg_.err = std::move(e);
+                ple_bg_.done.store(true, std::memory_order_release);
+                lk.lock();
+            }
+        });
+    }
+    {
+        std::lock_guard<std::mutex> lk(ple_bg_.mu);
+        ple_bg_.table = table;
+        ple_bg_.rows = rows;
+        ple_bg_.n = n;
+        ple_bg_.dst = h_ple_;
+        ple_bg_.flag = (volatile uint32_t*) (h_flag_ + 8);
+        ple_bg_.ok = true;
+        ple_bg_.err.clear();
+        ple_bg_.done.store(false, std::memory_order_relaxed);
+        ple_bg_.has = true;
+    }
+    ple_bg_.active = true;
+    ple_bg_.cv.notify_one();
+}
+
+bool Verifier::ple_async_join(std::string& err) {
+    if (!ple_bg_.active) return true;
+    while (!ple_bg_.done.load(std::memory_order_acquire)) basalt::platform::cpu_relax();
+    ple_bg_.active = false;
+    if (!ple_bg_.ok) {
+        if (err.empty()) err = ple_bg_.err;
+        return false;
+    }
+    return true;
+}
+
+void Verifier::ple_async_stop() {
+    std::string ignored;
+    (void) ple_async_join(ignored);
+    if (ple_bg_.th.joinable()) {
+        {
+            std::lock_guard<std::mutex> lk(ple_bg_.mu);
+            ple_bg_.stop = true;
+        }
+        ple_bg_.cv.notify_one();
+        ple_bg_.th.join();
+    }
+}
+
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
@@ -87,6 +156,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (one_card && !v->run_begin(T, tokens, pos0, err)) return false;
         if (!v->run_serve(pool, u, err)) {
             release_from(v, one_card ? v->next_ : nullptr);
+            std::string pe;
+            (void) v->ple_async_join(pe);
             return false;
         }
         if (v->next_ == nullptr && served) served();
@@ -130,6 +201,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     fl_.ple_rows.resize((size_t) kVerifyMaxT * PLE_N_HEADS);
     uint32_t* const ple_rows = fl_.ple_rows.data();
+    const bool ple_early_bg = !ar_on() && (ple_side_ || lb_ == 1) && do_ple && ple_async_;
     if (do_ple) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < T; ++t) {
@@ -137,14 +209,25 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             prev[0] = prev[1];
             prev[1] = tokens[t];
         }
-        ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
+        if (ple_early_bg) ple_async_start(ss.ple.table, ple_rows, (size_t) T);
+        else ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
     }
+    auto fail_bg = [&] {
+        std::string pe;
+        (void) ple_async_join(pe);
+    };
     std::atomic_thread_fence(std::memory_order_seq_cst);
     gm.mark(12);
     gs_split_ = dm_ != nullptr && gs_mixl_ != nullptr;
-    if (gs_split_ && !gs_live_ && !gs_move(true, err)) return false;
+    if (gs_split_ && !gs_live_ && !gs_move(true, err)) { fail_bg(); return false; }
     if (dm_ != nullptr) {   // this window's residency, then the peer window ahead of CUDA0's
-        if (!dm_begin(err, &gm)) return false;
+        if (!dm_begin(err, &gm)) { fail_bg(); return false; }
+        if (exp_flag("solo_stage", 0) != 0 && !dm_stage_places(err)) {
+            release_gpu_waits(5000);
+            (void) peer_released();
+            fail_bg();
+            return false;
+        }
     }
     ms_host += ms_since(t0);
     if (prof_on_) decode_gaps().verify_end = 0;   // set again only by a collected window
@@ -168,6 +251,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     set_head_keep(head_keep());
     if (!hs_launch(T, err)) {
         if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
+        fail_bg();
         return false;
     }
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
@@ -176,6 +260,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     ms_launch += ms_since(tl);
     if (le != cudaSuccess) {
         if (dm_ != nullptr) { release_gpu_waits(5000); (void) peer_released(); }
+        fail_bg();
         err = std::string("verify: launch: ") + cudaGetErrorString(le);
         return false;
     }
@@ -198,6 +283,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         if (sampler_list_len(sp.top_k, (int) n_vocab_) > kSamplerNarrowMax && sampled && !exact_head_rows(T, err)) {
             release_gpu_waits(5000);
             (void) peer_released();
+            fail_bg();
             return false;
         }
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
@@ -234,7 +320,7 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
     const bool ple_early = (ple_side_ || lb_ == 1) && do_ple;
-    if (ple_early) {
+    if (ple_early && !ple_early_bg) {
         const Clock::time_point tp = Clock::now();
         if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
             release_gpu_waits(5000);
@@ -412,8 +498,11 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
     const cudaError_t se = cudaStreamSynchronize(cs_);
     gm.mark(-1);
+    std::string ple_err;
+    const bool ple_ok = ple_async_join(ple_err);
     const bool dm_ok = dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
+    if (!ple_ok) { err = ple_err; return false; }
     if (hs_two_ && head_screened_ && basalt::kernels::q80p_vhead_link_failed(hs_link_)) {
         err = "verify: the peer's share of the head did not answer; the window is discarded; restart the engine";
         return false;

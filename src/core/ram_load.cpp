@@ -128,6 +128,15 @@ bool host_pin_budget(uint64_t& limit, std::string& why) {
     return query_host_pin_budget(limit, why, /*current_only=*/false);
 }
 
+bool host_nonlocal_memory(uint64_t& budget, uint64_t& usage) {
+    budget = usage = 0;
+    int d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, d) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return platform::nonlocal_memory(budget, usage, prop.luid, prop.luidDeviceNodeMask);
+}
+
 std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target) {
     std::vector<uint64_t> cuts{0};
     if (!end) return cuts;

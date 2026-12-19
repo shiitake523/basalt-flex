@@ -463,16 +463,39 @@ class Router:
                 self._unloading = None
                 self.cv.notify_all()
 
-    def vram(self, reserve_mib):
-        """POST /v1/vram: the reserve is the machine's, so a model loaded later applies it too."""
+    def vram(self, reserve_mib, evict=None, margin_mib=None, ram_budget_mib=None, engine_id=None, homes_only=False):
+        """POST /v1/vram: the reserve is the machine's, so a model loaded later applies it too. `evict`, `margin_mib`,
+        `ram_budget_mib` and `engine_id` (P7-N2-3D) go to the shown model; its replicas take the plain reserve.
+        P7-N2-4: a change meant for one engine process (`engine_id`) or `homes_only` touches no other model's reserve
+        (a stale one must change nothing anywhere); `homes_only` goes to the shown model alone."""
         active = self.shown()
+        if homes_only:   # the service refuses any resize word with it
+            return active.vram(reserve_mib, evict=evict, margin_mib=margin_mib, ram_budget_mib=ram_budget_mib,
+                               engine_id=engine_id, homes_only=True)
         replicas = self.replicas_for(active)
-        for svc in self.engines:
-            if svc not in replicas:
-                svc.vram_reserve = reserve_mib
-        result = active.vram(reserve_mib)
+        if engine_id is None:
+            for svc in self.engines:
+                if svc not in replicas:
+                    svc.vram_reserve = reserve_mib
+        kw = {k: v for k, v in (("evict", evict), ("margin_mib", margin_mib), ("ram_budget_mib", ram_budget_mib),
+                                ("engine_id", engine_id)) if v is not None}
+        result = active.vram(reserve_mib, **kw) if kw else active.vram(reserve_mib)
         if active in self.pools:
             return {**result, "replicas": [{"gpu": r.gpu_index, **(result if r is active else r.vram(reserve_mib))}
+                                          for r in replicas]}
+        return result
+
+    def ram(self, budget_mib, if_idle=False, mid_decode=False, step_mib=0, engine_id=None, *, reclaim_cache_mib=0):
+        """POST /v1/ram: the shown model's RAM tier of the experts (a model's own size: not applied to the others).
+        `engine_id` names one engine process, so it is checked on the shown one only (replicas: their own)."""
+        active = self.shown()
+        if reclaim_cache_mib:
+            return active.ram(budget_mib, if_idle, mid_decode, step_mib, engine_id, reclaim_cache_mib=reclaim_cache_mib)
+        result = active.ram(budget_mib, if_idle, mid_decode, step_mib, engine_id)
+        if active in self.pools:
+            replicas = self.replicas_for(active)
+            return {**result, "replicas": [{"gpu": r.gpu_index, **(result if r is active else
+                                                                   r.ram(budget_mib, if_idle, mid_decode, step_mib))}
                                           for r in replicas]}
         return result
 

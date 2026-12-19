@@ -143,6 +143,8 @@ private:
               const kernels::wgemm::Workspace& ws, cudaStream_t s,
               kernels::q8mma::Table table = kernels::q8mma::Table::Split) const;
     void* dev(size_t bytes, bool& ok);
+    void clear_draft_graphs();
+    bool record_solo_draft(int sess, int64_t pos, bool dev_pos, cudaStream_t s, std::string& err);
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
                     std::string& err);
@@ -205,6 +207,8 @@ private:
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
     bool batch_synced_ = true;
+    std::vector<cudaGraphExec_t> draft_graphs_;   ///< per-session captured solo draft graphs
+    bool draft_graph_off_ = false;                ///< disabled after a capture failure or --exp df_graph=0
 };
 
 }  // namespace basalt::core

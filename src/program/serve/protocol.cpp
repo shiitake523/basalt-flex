@@ -376,6 +376,23 @@ int Runtime::init_protocol() {
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
             if (l == "STOP") { stop_req.store(true); continue; }
+            if (l.rfind("RAM_MID", 0) == 0 && (l.size() == 7 || l[7] == ' ')) {
+                // never touches expert memory and writes nothing: the newest ask is latched for the command thread,
+                // which applies it at the next decode window end or, idle, at once (the marker line wakes it there;
+                // applied already by then, the marker finds nothing pending)
+                RamMidAsk ask;
+                std::string why;
+                if (parse_ram_mid(l, ask, why)) {
+                    ask.at = std::chrono::steady_clock::now();
+                    ram_mid_.latch(ask);
+                } else {
+                    ram_mid_.latch_bad(ask.id, why);
+                }
+                std::lock_guard<std::mutex> lk(in_mu);
+                in_lines.push_back("RAM_MID");
+                in_cv.notify_one();
+                continue;
+            }
             if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its
                 // calls are thread-safe), the one answer line comes from the command thread; a TRACE while one
                 // is outstanding is dropped (the server sends one at a time).  The reader writes nothing.

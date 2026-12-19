@@ -72,6 +72,9 @@ public:
     basalt::model::Result probe_command(const std::string& line) override { return e_.probe_command(line); }
     basalt::model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     basalt::model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
+    basalt::model::Result set_vram_change(const basalt::model::VramChange& c, int64_t& expert_slots,
+                                          std::string& reply) override;
+    basalt::model::Result set_ram_budget(const basalt::model::RamChange& c, std::string& reply) override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;

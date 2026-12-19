@@ -23,7 +23,7 @@ from serve import ROOT
 from serve.api.anthropic import anthropic_collect, anthropic_events
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy,
-                                 ModelUnavailable, ServerStarting)
+                                 ModelUnavailable, PartialVramChange, ServerStarting, StaleEngine)
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
@@ -32,6 +32,7 @@ from serve.frontend import anthropic_to_messages, forced_call, openai_to_message
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, finish_reason, openai_chunks, openai_collect
 from serve.api.responses import ResponsesError
 from serve.prompt import CTX_SLACK, PromptText, primed
+from serve.load_gate import TOKEN_HEADER, TokenRefused
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
@@ -81,6 +82,7 @@ OWN_PAGE_ROUTES = {
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
+    "/v1/ram": "the RAM tier of the experts can be resized",
     "/v1/trace": "a trace dump can be written",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
@@ -638,9 +640,16 @@ def make_handler(target: Service | Router):
                 return
             if path == "/load":                              # load ahead of a request
                 self.svc = router.shown()
+                gate = self.svc.load_gate
+                try:
+                    gate.accept(self.headers.get(TOKEN_HEADER))   # autoload off: a supervisor's token, before the turn
+                except TokenRefused as e:
+                    self._json(403, {"error": {"type": "forbidden", "message": str(e)}})
+                    return
                 try:
                     self._take_turn()
-                    router.load(self.svc)
+                    with gate.authorized():
+                        router.load(self.svc)
                     self._json(200, {"status": "loaded"})
                 except (GpuBusy, EngineDied) as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
@@ -678,22 +687,28 @@ def make_handler(target: Service | Router):
                         result = router.unload(target)
                         if result == "busy":
                             raise ModelBusy("a request is running or queued")
-                    elif target in router.pools or target.loading:                 # a load in progress: wait for it like any request
-                        self._take_turn()
-                        router.load(target)
-                        result = "loaded"
                     else:
-                        self._take_turn()                # another model's turn: this load waits for it
-                        if not target.fifo.acquire(blocking=False):
-                            raise ModelBusy("a request is running or queued")
                         try:
-                            with target.status_lock:
-                                if target.status.get("busy") or target.status.get("queued"):
+                            target.load_gate.accept(self.headers.get(TOKEN_HEADER))   # autoload off: 403 first
+                        except TokenRefused as e:
+                            self._json(403, {"error": {"type": "forbidden", "message": str(e)}})
+                            return
+                        with target.load_gate.authorized():
+                            if target in router.pools or target.loading:   # a load in progress: wait for it like any request
+                                self._take_turn()
+                                router.load(target)
+                            else:
+                                self._take_turn()        # another model's turn: this load waits for it
+                                if not target.fifo.acquire(blocking=False):
                                     raise ModelBusy("a request is running or queued")
-                            target.ensure_loaded()
-                            target.last_request_at = time.time()
-                        finally:
-                            target.fifo.release()
+                                try:
+                                    with target.status_lock:
+                                        if target.status.get("busy") or target.status.get("queued"):
+                                            raise ModelBusy("a request is running or queued")
+                                    target.ensure_loaded()
+                                    target.last_request_at = time.time()
+                                finally:
+                                    target.fifo.release()
                         result = "loaded"
                     self._json(200, {"status": result, **target.v1_status()})
                     return
@@ -747,12 +762,83 @@ def make_handler(target: Service | Router):
                         self._json(e.status, e.body())
                     return
                 if path == "/v1/vram":                       # resize the VRAM reserve
+                    unknown = sorted(set(req) - {"reserve_mib", "evict", "margin_mib", "ram_budget_mib", "engine_id",
+                                                 "homes_only"})
+                    if unknown:
+                        raise ValueError(f"/v1/vram: unknown field(s) {', '.join(unknown)} (it takes reserve_mib, "
+                                         f"evict, margin_mib, ram_budget_mib, engine_id and homes_only)")
+                    ho = req.get("homes_only", False)
+                    if not isinstance(ho, bool):
+                        raise ValueError("homes_only: true or false")
                     r = req.get("reserve_mib")
                     if r is not None and (isinstance(r, bool) or not isinstance(r, int) or r < 0):
                         raise ValueError("reserve_mib: a whole number of MiB (0 or more), or null for the start's")
+                    ev = req.get("evict")
+                    if ev is not None and ev not in ("auto", "ram", "lean", "ssd"):
+                        raise ValueError("evict: auto, ram, lean or ssd (where the experts a shrink gives up go)")
+                    mg = req.get("margin_mib")
+                    if mg is not None and (isinstance(mg, bool) or not isinstance(mg, int) or mg < 0 or mg > (1 << 20)):
+                        raise ValueError("margin_mib: a whole number of MiB (0 or more)")
+                    rb = req.get("ram_budget_mib")
+                    if rb is not None and (isinstance(rb, bool) or not isinstance(rb, int) or rb < 0 or rb > (1 << 40)):
+                        raise ValueError("ram_budget_mib: a whole number of MiB (0 or more)")
+                    eid = req.get("engine_id")
+                    if eid is not None and (not isinstance(eid, str) or not eid or len(eid) > 64):
+                        raise ValueError("engine_id: the status's ram.engine_id (a string), or null")
+                    if ho and "reserve_mib" in req:
+                        raise ValueError("homes_only: no reserve_mib with it (nothing is resized)")
                     try:
-                        out = router.vram(r)
+                        out = router.vram(r, ev, mg, rb, eid, homes_only=True) if ho else router.vram(r, ev, mg, rb, eid)
                         self._json(202 if out.get("status") == "pending" else 200, out)
+                    except StaleEngine as e:
+                        self._json(409, {"error": {"type": "stale_engine", "message": str(e)}})
+                    except PartialVramChange as e:            # the RAM step stays done: say so, never "nothing changed"
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e),
+                                                   "partial": True, "ram_first": e.ram_first}})
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/ram":                        # resize the RAM tier of the experts, between requests
+                    unknown = sorted(set(req) - {"resident_budget_mib", "if_idle", "mid_decode", "step_mib", "engine_id",
+                                                 "reclaim_cache_mib"})
+                    if unknown:
+                        raise ValueError(f"/v1/ram: unknown field(s) {', '.join(unknown)} "
+                                         "(it takes resident_budget_mib, if_idle, mid_decode, step_mib, engine_id "
+                                         "and reclaim_cache_mib)")
+                    if "resident_budget_mib" not in req:
+                        raise ValueError("resident_budget_mib: required (a whole number of MiB, or null for the "
+                                         "figures only)")
+                    b = req["resident_budget_mib"]
+                    if b is not None and (isinstance(b, bool) or not isinstance(b, int) or b < 0 or b > (1 << 40)):
+                        raise ValueError("resident_budget_mib: a whole number of MiB (0 or more), or null for the "
+                                         "figures only")
+                    if_idle = req.get("if_idle", False)
+                    if not isinstance(if_idle, bool):
+                        raise ValueError("if_idle: true or false")
+                    mid = req.get("mid_decode", False)
+                    if not isinstance(mid, bool):
+                        raise ValueError("mid_decode: true or false")
+                    step = req.get("step_mib", 0)
+                    if isinstance(step, bool) or not isinstance(step, int) or step < 0 or step > (1 << 20):
+                        raise ValueError("step_mib: a whole number of MiB (0: all at once)")
+                    if step and not mid:
+                        raise ValueError("step_mib: only with mid_decode")
+                    eid = req.get("engine_id")
+                    if eid is not None and (not isinstance(eid, str) or not eid or len(eid) > 64):
+                        raise ValueError("engine_id: the status's ram.engine_id (a string), or null")
+                    reclaim = req.get("reclaim_cache_mib")
+                    if "reclaim_cache_mib" in req and (type(reclaim) is not int or not 1 <= reclaim <= 4096
+                                                       or b is not None or not if_idle or mid or eid is None):
+                        raise ValueError("reclaim_cache_mib requires 1..4096 MiB, a null budget, if_idle and engine_id")
+                    try:
+                        out = (router.ram(b, if_idle, mid, step, eid, reclaim_cache_mib=reclaim) if reclaim is not None
+                               else router.ram(b, if_idle, mid, step, eid))
+                        code = {"pending": 202, "busy": 409, "stale": 409, "superseded": 409}.get(out.get("status"), 200)
+                        self._json(code, out)
+                    except StaleEngine as e:
+                        self._json(409, {"error": {"type": "stale_engine", "message": str(e)}})
+                    except TimeoutError as e:
+                        self._json(504, {"error": {"type": "server_error", "message": str(e)}})
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return

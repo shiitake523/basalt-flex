@@ -71,5 +71,20 @@ class WakeBlocked(RuntimeError):
     """A sleeping engine cannot wake yet: the VRAM its state needs is not free. The engine is untouched and stays asleep."""
 
 
+class StaleEngine(RuntimeError):
+    """A control (a RAM resize) was meant for an engine process that is no longer the running one (an unload and load
+    came between): it is not applied to its successor (a 409)."""
+
+
+class PartialVramChange(ValueError):
+    """POST /v1/vram with ram_budget_mib (P7-N2-4): the RAM tier was shrunk first and then the VRAM change was
+    refused. The RAM step stays done; `ram_first` says what it changed, so a caller never reads the refusal as
+    "nothing changed" (a 400 with the RAM figures)."""
+
+    def __init__(self, message: str, ram_first: dict):
+        super().__init__(message)
+        self.ram_first = ram_first
+
+
 class GpuBusy(RuntimeError):
     """The model is unloaded and free VRAM is below min_free_vram_mib, so the engine is not started."""

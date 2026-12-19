@@ -62,6 +62,80 @@ std::vector<ImgKey> Runtime::imgs_below(const std::vector<ImgKey>& all, int64_t 
 
 bool Runtime::batch_on() { for (const BSlot& b : bs) if (b.active) return true; return false; }
 
+void Runtime::apply_pending_ram_mid(bool mid_decode) {
+    using Ms = std::chrono::duration<double, std::milli>;
+    if (!ram_mid_.pending()) return;
+    if (!mid_decode && batch_on()) return;   // slots decode: a round's end applies it (ram_mid_at_round_end), or idle
+    if (mid_decode && halted()) return;      // the request is ending: idle applies it right after
+    const auto t0 = std::chrono::steady_clock::now();
+    RamMidLatch::Take t = ram_mid_.take();
+    for (const auto& s : t.superseded)
+        std::printf("RAM_MID status=superseded id=%llu by=%llu\n", (unsigned long long) s.first,
+                    (unsigned long long) s.second);
+    for (const auto& b : t.bad)
+        std::printf("RAM_MID status=error id=%llu error=%s\n", (unsigned long long) b.first, ram_mid_word(b.second).c_str());
+    if (!t.has) {
+        std::fflush(stdout);
+        return;
+    }
+    const RamMidAsk& a = t.ask;
+    RamMidProgress pr = t.prog;
+    if (stdin_lost.load()) {   // the engine is ending: nothing is changed
+        if (ram_mid_.settle(t.seq, true, pr))
+            std::printf("RAM_MID status=cancelled id=%llu reason=engine_ending\n", (unsigned long long) a.id);
+        std::fflush(stdout);
+        return;
+    }
+    // mid decode a stepped ask gives back at most its step here (the rest at the next window ends); idle, all of it
+    const int64_t step = mid_decode ? a.step_mib : 0;
+    std::string cmd = "RAM " + std::to_string((long long) a.budget_mib) + " shrink";
+    if (step > 0) cmd += " step=" + std::to_string((long long) step);
+    std::string err, reply;
+    const BusyScope busy_scope(mid_decode ? "ram mid decode" : "ram mid");
+    const bool ok = ram_command(cmd, err, &reply);
+    const auto t1 = std::chrono::steady_clock::now();
+    const double pause_ms = Ms(t1 - t0).count();
+    if (pr.boundaries == 0) pr.first = t0;
+    ++pr.boundaries;
+    if (mid_decode) ++pr.decode_boundaries;
+    pr.pause_sum_ms += pause_ms;
+    pr.pause_max_ms = std::max(pr.pause_max_ms, pause_ms);
+    int64_t released = 0, before = -1;
+    if (ok && ram_reply_int(reply, "released_mib", released)) pr.released_mib += released;
+    if (ok && pr.before_mib < 0 && ram_reply_int(reply, "before_mib", before)) pr.before_mib = before;
+    const double wait_ms = Ms(pr.first - a.at).count(), total_ms = Ms(t1 - a.at).count();
+    char head[600];
+    if (!ok) {
+        // replaced meanwhile (settle false): its final answer is the superseded one owed, this is a step that failed
+        const bool final_answer = ram_mid_.settle(t.seq, true, pr);
+        std::snprintf(head, sizeof head,
+                      "RAM_MID status=%s id=%llu mid_decode=%d boundaries=%d decode_boundaries=%d pause_ms=%.2f "
+                      "pause_sum_ms=%.2f pause_max_ms=%.2f wait_ms=%.2f total_ms=%.2f released_total_mib=%lld error=",
+                      final_answer ? "error" : "step", (unsigned long long) a.id, mid_decode ? 1 : 0, pr.boundaries,
+                      pr.decode_boundaries, pause_ms,
+                      pr.pause_sum_ms, pr.pause_max_ms, wait_ms, total_ms, (long long) pr.released_mib);
+        std::fputs((std::string(head) + ram_mid_word(err) + "\n").c_str(), stdout);
+        std::fflush(stdout);
+        stats_tick(true);
+        return;
+    }
+    const bool done = !mid_decode || step <= 0 || ram_mid_done(reply, a.budget_mib);
+    // replaced meanwhile (settle false): said as a step, its final answer is the superseded one owed
+    const bool final_answer = ram_mid_.settle(t.seq, done, pr) && done;
+    std::snprintf(head, sizeof head,
+                  "RAM_MID status=%s id=%llu mid_decode=%d boundary=%d boundaries=%d decode_boundaries=%d pause_ms=%.2f "
+                  "pause_sum_ms=%.2f pause_max_ms=%.2f wait_ms=%.2f total_ms=%.2f released_total_mib=%lld "
+                  "before_total_mib=%lld budget_mib=%lld step_mib=%lld ",
+                  final_answer ? "ok" : "step", (unsigned long long) a.id, mid_decode ? 1 : 0, pr.boundaries, pr.boundaries,
+                  pr.decode_boundaries, pause_ms, pr.pause_sum_ms, pr.pause_max_ms, wait_ms, total_ms,
+                  (long long) pr.released_mib, (long long) pr.before_mib, (long long) a.budget_mib, (long long) a.step_mib);
+    std::fputs((std::string(head) + ram_reply_words(reply) + "\n").c_str(), stdout);
+    std::fflush(stdout);
+    if (done) stats_tick(true);
+    basalt::log::info("basalt serve", "RAM_MID id=%llu %s at a %s: %.1f ms (boundary %d)", (unsigned long long) a.id,
+                      done ? "done" : "step", mid_decode ? "decode window end" : "idle point", pause_ms, pr.boundaries);
+}
+
 void Runtime::gaps_flush() {
     trace_reply(false);   // a TRACE whose dump ended between the windows is answered here
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);
@@ -185,6 +259,7 @@ Flow Runtime::dispatch() {
         }
         if (!drain_split_pipeline()) return Flow::error;
     } else {
+        if (ram_mid_.pending()) apply_pending_ram_mid(false);   // asked while a request ran (or slots decoded): now
         if (trace_state_.load() != 0) trace_reply(true);   // a TRACE taken while slots decoded, its dump not
                                                            // finished then: idle now, so wait for it here
         round_end_ = {};   // idle: the gap from here to a later first round is not command work
@@ -242,6 +317,26 @@ Flow Runtime::dispatch() {
         if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
         std::fflush(stdout);
         stats_tick(true);   // the cards' expert slots moved
+        return Flow::next;
+    }
+    if (line == "RAM_MID") {   // the reader's marker: an ask latched (applied here when idle; batch slots: later)
+        if (!batch_on() && ram_mid_.pending()) apply_pending_ram_mid(false);
+        return Flow::next;
+    }
+    if (line == "RAM" || line.rfind("RAM ", 0) == 0) {   // between requests, not a request; the KV stays as it is
+        std::string rerr;
+        if (batch_on()) rerr = "RAM: not while batch slots are decoding";
+        else {
+            const BusyScope busy_scope("ram");
+            ram_command(line, rerr);
+        }
+        if (!rerr.empty()) {
+            for (char& c : rerr)
+                if (c == ' ' || c == '\n' || c == '\r') c = '_';
+            std::printf("RAM status=error error=%s\n", rerr.c_str());
+        }
+        std::fflush(stdout);
+        stats_tick(true);
         return Flow::next;
     }
     if (line == "TRACE") {   // a flight-recorder dump on request, at any time (the reader thread set the state)

@@ -145,6 +145,9 @@ void free_region(void* mapping_base, uint64_t mapping_bytes);
 /// refusal is the limit.
 bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
                 uint32_t node_mask = 0, bool shared_mapping = false);
+/// The DXGI non-local segment of adapter `luid` as this process sees it: its budget and this process's usage, the
+/// smallest budget over the nodes of `node_mask` (Windows; false elsewhere, or when the adapter reports none).
+bool nonlocal_memory(uint64_t& budget, uint64_t& usage, const char* luid, uint32_t node_mask);
 
 // Portable registrations consume each WDDM adapter's non-local budget. Host VMM instead backs the CPU tier
 // without registering the same pages on every adapter; other platforms keep their existing allocation path.
@@ -225,6 +228,10 @@ inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 /// The RAM a page-locked or fully resident allocation may take now: HostMemory::pinnable (`available` when it is not
 /// `pinned`) less ram_reserve().  `known` is false when the OS gives no reading (nothing is refused then).
 uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
+
+/// The system commit charge left (`avail`) and its limit (RAM plus page file), Windows; false elsewhere or when the
+/// OS gives no reading.
+bool commit_charge(uint64_t& avail, uint64_t& limit);
 
 /// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
 /// _exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
@@ -356,6 +363,14 @@ void ram_guard_reclaim_view(const void* base, uint64_t bytes);
 /// Gives that view back now, whatever the reading: for an admission that needs more free RAM than the guard's lead
 /// covers (a long conversation's image), so that it is not refused over pages the OS can reclaim.
 void ram_guard_reclaim_now();
+
+/// A bounded pass over the registered model view. Bytes describe the scan and the ranges offered to the OS.
+struct MappedReclaim {
+    uint64_t scanned_bytes = 0;
+    uint64_t offered_bytes = 0;
+};
+bool mapped_reclaim_supported();
+MappedReclaim reclaim_mapped_pages(const void* registered_base, uint64_t target_bytes);
 
 /// Whether the OS file cache could keep the `read_bytes` the expert file is read for, beside
 /// `arena_bytes` of RAM held by the engine's own copy of the experts and `margin` for everything else, with `avail`

@@ -37,9 +37,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <map>
+#include <mutex>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace basalt::kernels::cpu { class ExpertPool; }
@@ -391,6 +394,11 @@ public:
     int solo_set_count() const;
     /// The rate (GB/s) the staged copies reach while windows run: the device tail's staged share is planned for it.
     void set_staged_link(double gbps);
+    /// Compute the per-miss-count staged expert table `kt[0..kDmCap]` for a given blob size, slot cap, and link rate.
+    /// Reads optional `--exp` overrides (`stage_pool_fix_us`, `stage_pool_gbps`, `stage_fix_us`, `stage_link_gbps`, `stage_min`).
+    static std::vector<int32_t> staged_table(int64_t blob, int stage_slots, double link_gbps);
+    /// Return the fewest distinct CPU misses `m` for which `kt[m] > 0` (matches `dm_->stage_min` / diagnostic log).
+    static int staged_min_misses(const std::vector<int32_t>& kt);
     /// The last batch window's staged-copy stamps (ns, two a layer: start, end; 0: no copy that layer); false before any.
     bool link_stamps(std::vector<unsigned long long>& out);
 
@@ -415,7 +423,9 @@ public:
     }
     /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage), else
     /// null: the block drafter's commit of the window's rows may start there, beside the window's head.
-    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && dm_ == nullptr ? df_taps_ev_ : nullptr; }
+    cudaEvent_t df_taps_event() const {
+        return lb_ == 0 && next_ == nullptr && (dm_ == nullptr || df_early_dm_) ? df_taps_ev_ : nullptr;
+    }
     /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once).
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     static uint64_t pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le);
@@ -630,7 +640,6 @@ private:
     /// Batch windows' staged copies timed on the GPU (two stamps a layer, written around the copy when it runs inline) and the link rate they imply.
     unsigned long long* link_st_ = nullptr;
     double link_gbps_ = 18.0;
-    static std::vector<int32_t> staged_table(int64_t blob, int stage_slots, double link_gbps);
     unsigned long long* prof_ = nullptr;              // device: n_layers * kProfPer + 4 stamps
     std::vector<unsigned long long> prof_h_;
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
@@ -700,6 +709,27 @@ private:
     std::function<void()> served_hook_;
     std::function<void()> taps_hook_;   ///< set_taps_hook
     cudaEvent_t df_taps_ev_ = nullptr;  ///< df_taps_event
+    bool df_early_dm_ = true;           ///< allow df_taps_event with device-planned MoE (dm_ != nullptr)
+    bool ple_async_ = true;             ///< --exp ple_async=1: gather PLE rows on a background thread
+    struct PleAsync {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        bool stop = false;
+        bool has = false;
+        bool active = false;
+        bool ok = true;
+        std::atomic<bool> done{true};
+        basalt::kernels::PleTable* table = nullptr;
+        const uint32_t* rows = nullptr;
+        size_t n = 0;
+        float* dst = nullptr;
+        volatile uint32_t* flag = nullptr;
+        std::string err;
+    } ple_bg_;
+    void ple_async_start(basalt::kernels::PleTable* table, const uint32_t* rows, size_t n);
+    bool ple_async_join(std::string& err);
+    void ple_async_stop();
     cudaEvent_t fence_ev_ = nullptr;      // dm_fence
     bool landed_glue_ = true;             // every device-planned layer captured so far ran dec_moe_glue
     cudaEvent_t commit_done_ = nullptr;   // recorded after an async commit (set_commit_async); see wait_commit
@@ -778,9 +808,10 @@ private:
     static constexpr int64_t kPcieGroupRows = 4;                  // the PCIe call's groups side by side (of <= 16)
     uint8_t* hit_xq_ = nullptr;
     uint8_t* nat_xq_ = nullptr;   // q8_1 activations for a native pack's grouped experts
-    uint16_t* xh16_ = nullptr;    // f16 activation rows for a wide window's tensor-core experts (tile_layer)
-    // the zero-doorbell graph's routed experts of layer l on tensor cores (kernels/moe_ffn.hpp's tiles): NVFP4 at 2048 x 512
-    bool tile_layer(int64_t l) const;
+    uint16_t* xh16_ = nullptr;    // f16 activation rows for tensor-core experts (tile_type)
+    // NVFP4 (40) on tensor cores (kernels/moe_ffn.hpp's tiles) at 2048 x 512: all-resident or CUDA0 alone (80b9e531)
+    int tile_type(int64_t l) const;
+    bool tile_layer(int64_t l) const { return ar_on() && tile_type(l) != 0; }
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;

@@ -201,10 +201,44 @@ public:
         }
     }
     // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.
+    // P7-N2-3D: `evict=auto|ram|lean|ssd` (where the experts a shrink gives up go, basalt/core/vram_evict.hpp) and
+    // `margin=<mib>` (what a move to RAM keeps free) may follow.  P7-N2-4: `VRAM homes` alone resizes nothing and
+    // hands the RAM homes back (the expert cache keeps its size whatever the free VRAM is).
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override {
-        char* end = nullptr;
-        const long long reserve = cmd.size() > 4 ? std::strtoll(cmd.c_str() + 4, &end, 10) : -1;
-        if (cmd.size() > 4 && (end == cmd.c_str() + 4 || reserve < 0)) { e = "expected: VRAM [reserve_mib]"; return false; }
+        basalt::model::VramChange vc;
+        long long reserve = -1;
+        {
+            std::istringstream in(cmd.substr(4));
+            std::string w;
+            bool first = true;
+            auto whole = [](const std::string& s, long long& v) {
+                if (s.empty() || s.size() > 18 || s.find_first_not_of("0123456789") != std::string::npos) return false;
+                v = std::strtoll(s.c_str(), nullptr, 10);
+                return true;
+            };
+            const char* usage = "expected: VRAM [reserve_mib] [evict=auto|ram|lean|ssd] [margin=<mib>], or VRAM homes";
+            while (in >> w) {
+                long long v = 0;
+                if (first && w == "homes") {
+                    vc.homes_only = true;
+                    vc.explicit_evict = true;   // a model without the choice refuses it
+                } else if (vc.homes_only) {   // nothing may follow it
+                    e = usage;
+                    return false;
+                } else if (first && whole(w, v)) reserve = v;
+                else if (w.rfind("evict=", 0) == 0 && basalt::core::parse_vram_evict(w.substr(6), vc.evict))
+                    vc.explicit_evict = true;
+                else if (w.rfind("margin=", 0) == 0 && whole(w.substr(7), v) && v <= (1ll << 20)) {
+                    vc.margin_mib = v;
+                    vc.explicit_evict = true;
+                } else {
+                    e = usage;
+                    return false;
+                }
+                first = false;
+            }
+        }
+        vc.reserve_mib = reserve;
         if (reserve >= 0) {
             const int floor = vram_floor_mib();
             if (reserve < floor) {
@@ -217,11 +251,53 @@ public:
             }
         }
         int64_t slots = 0;
-        if (const basalt::model::Result r = session().set_vram_reserve(reserve, slots); !r.ok()) {
+        std::string vline;
+        if (const basalt::model::Result r = session().set_vram_change(vc, slots, vline); !r.ok()) {
             e = r.message;
             return false;
         }
-        return memory_reply(reserve, slots, reply);
+        if (vline.empty()) return memory_reply(reserve, slots, reply);
+        if (reply != nullptr) *reply = vline;
+        else std::fputs(vline.c_str(), stdout);
+        return true;
+    }
+    // RAM [budget_mib [shrink] [step=<mib>]]: the RAM tier of the experts to that size (`shrink`: refused when that
+    // would grow it; `step`: at most that much given back now); RAM alone: the figures, no change.  One reply line.
+    bool ram_command(const std::string& cmd, std::string& e, std::string* reply) override {
+        basalt::model::RamChange rc;
+        std::istringstream in(cmd.substr(3));
+        std::string w;
+        bool first = true;
+        auto whole = [](const std::string& s, long long& v) {
+            if (s.empty() || s.size() > 18 || s.find_first_not_of("0123456789") != std::string::npos) return false;
+            v = std::strtoll(s.c_str(), nullptr, 10);
+            return true;
+        };
+        while (in >> w) {
+            long long v = 0;
+            if (first && w.rfind("reclaim=", 0) == 0 && whole(w.substr(8), v) && v > 0 && v <= 4096 && !(in >> w)) {
+                rc.reclaim_cache_mib = v;
+                break;
+            }
+            if (first && whole(w, v)) rc.budget_mib = v;
+            else if (!first && w == "shrink") rc.shrink_only = true;
+            else if (!first && w.rfind("step=", 0) == 0 && whole(w.substr(5), v)) rc.step_mib = v;
+            else {
+                e = "expected: RAM [budget_mib [shrink] [step=<mib>]] or RAM reclaim=<1..4096 MiB>";
+                return false;
+            }
+            first = false;
+        }
+        if (rc.budget_mib > (int64_t) (UINT64_MAX >> 21)) { e = "RAM budget is too large"; return false; }
+        std::string line;
+        if (const basalt::model::Result r = session().set_ram_budget(rc, line); !r.ok()) {
+            e = r.message;
+            return false;
+        }
+        if (line.empty() || line.back() != '\n') line.push_back('\n');
+        if (reply != nullptr) *reply = line;
+        else std::fputs(line.c_str(), stdout);
+        return true;
     }
     void sleep_command(bool down, std::string& e) override {
         std::string reply;
@@ -1128,7 +1204,12 @@ public:
     }
     void mark_after_window() {}
     void mark_loop_end() {}
-    void shed_low() { rt_.shed_if_low(); }
+    // a decode window's end: the window committed, its tokens out, the next window's drafts made (draft_end read
+    // them back), the CPU warm-up stopped with the window; the RAM change itself drains the rest (ram_command)
+    void shed_low() {
+        if (rt_.ram_mid_.pending()) rt_.apply_pending_ram_mid(true);
+        rt_.shed_if_low();
+    }
     void stamp_loop_end() {}
     void decode_end() {}
 

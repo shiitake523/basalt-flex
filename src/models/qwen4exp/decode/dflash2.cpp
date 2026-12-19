@@ -1,6 +1,7 @@
 // src/models/qwen4exp/decode/dflash2.cpp - see the header.
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -17,6 +18,7 @@
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cstring>
@@ -99,7 +101,17 @@ bool Dflash2Config::from_meta(const Json& meta, const ModelGeometry& g, uint64_t
     return true;
 }
 
+void Dflash2Drafter::clear_draft_graphs() {
+    for (cudaGraphExec_t& ex : draft_graphs_) {
+        if (ex != nullptr) {
+            cudaGraphExecDestroy(ex);
+            ex = nullptr;
+        }
+    }
+}
+
 Dflash2Drafter::~Dflash2Drafter() {
+    clear_draft_graphs();
     for (void* p : allocs_) cudaFree(p);
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_ids_) cudaFreeHost(h_ids_);
@@ -285,6 +297,9 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     // the rings: a window and a block past it, so a block's own cells never cover a position the window still reads
     cap_ = c_.window + 64;
     rings_.assign((size_t) std::max(sessions, 1), std::vector<Ring>((size_t) c_.layers));
+    clear_draft_graphs();
+    draft_graphs_.assign(rings_.size(), nullptr);
+    draft_graph_off_ = exp_flag("df_graph", 1) == 0;
     if (!rings_for(0, err)) return false;
     const int B = c_.block, R = kTapRows;
     for (Lane& ln : lane_) {
@@ -387,6 +402,7 @@ bool Dflash2Drafter::bind(const NativeHead* head, int64_t n_vocab, std::string& 
     if (native_embed() == nullptr) { err = "dflash2: the target's embedding is not the native table"; return false; }
     if (sel_rows_ != n_vocab) { err = "dflash2: the selector's vocabulary is not the target's"; return false; }
     head_ = head;
+    clear_draft_graphs();
     mask_x_set_ = false;   // the mask rows again from the embedding bound now
     n_vocab_ = n_vocab;
     bool ok = true;
@@ -662,29 +678,13 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
     return true;
 }
 
-bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err) {
-    if (sess < 0 || (size_t) sess >= rings_.size() || head_ == nullptr) {
-        err = "dflash2: a draft for a session the drafter does not hold";
-        return false;
-    }
-    if (!has_rings(sess)) { err = "dflash2: a draft for a session without its rings"; return false; }
-    const auto t0 = std::chrono::steady_clock::now();
+bool Dflash2Drafter::record_solo_draft(int sess, int64_t pos, bool dev_pos, cudaStream_t s, std::string& err) {
     const int B = c_.block, D1 = B - 1;
     const int64_t N = n_embd_, AQ = (int64_t) c_.n_head * c_.head_dim, KV = (int64_t) c_.n_kv * c_.head_dim;
     const int groups = (int) (N / c_.conv_group);
-    h_meta_[0] = anchor;
-    for (int t = 0; t < B; ++t) h_meta_[1 + 3 * t] = h_meta_[2 + 3 * t] = h_meta_[3 + 3 * t] = (int32_t) (pos + t);
-    if (!mask_x_set_) {   // the mask rows once: a draft gathers only its anchor
-        const std::vector<int32_t> mk((size_t) D1, c_.mask_id);
-        cudaMemcpyAsync(tok_ + 1, mk.data(), (size_t) D1 * 4, cudaMemcpyHostToDevice, s);
-        native_embed()->gather_dev(tok_ + 1, D1, mask_x_, s);
-        mask_x_set_ = true;
-    }
-    // the anchor, then 3 positions a row, in one copy (the mask rows' ids at tok_ + 1 are used once, above)
+    // the anchor, then 3 positions a row, in one copy (the mask rows' ids at tok_ + 1 are used once, before capture)
     cudaMemcpyAsync(tok_, h_meta_, (size_t) (1 + 3 * B) * 4, cudaMemcpyHostToDevice, s);
     const int32_t* pos3 = tok_ + 1;
-    // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
-    if (map_ != nullptr && !ctx_send(&anchor, 1, s, err)) return false;
     cudaMemcpyAsync(x_ + N, mask_x_, (size_t) D1 * N * 4, cudaMemcpyDeviceToDevice, s);
     native_embed()->gather_dev(tok_, 1, x_, s);
     kernels::WindowSegs segs;
@@ -714,17 +714,18 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
             gemm(w, r, y, 3, N, act_, B, lane_[0].ws, s);
         }
         kernels::attn_qk_prepare(q_, kb_, vb_, D.q_norm, D.k_norm, c_.eps, rope, pos3, B, c_.n_head, c_.n_kv, qo_, rg.k, rg.v,
-                                 pos, s, c_.head_dim, false, cap_);
+                                 dev_pos ? 0 : pos, s, c_.head_dim, false, cap_, dev_pos ? pos3 : nullptr);
         kernels::GqaWindowSeg gs;
         gs.k_cache = rg.k;
         gs.v_cache = rg.v;
-        gs.pos0 = pos;
+        gs.pos0 = dev_pos ? 0 : pos;
         gs.T = B;
-        gs.hi = pos + B;
+        gs.hi = dev_pos ? B : pos + B;
         gs.window = c_.window;
         gs.cap = cap_;
         gs.causal = c_.causal;
         gs.min_pos = 0;
+        gs.pos_dev = dev_pos ? pos3 : nullptr;
         // one segment: every split of the context the plain layout gives (a batch draft's many segments take the wide one)
         kernels::gqa_window_attn_segs(qo_, c_.n_head, c_.n_kv, c_.head_dim, &gs, 1, att_scr_, att_cells_, nullptr, s, false,
                                       static_cast<uint16_t*>(act_));
@@ -782,6 +783,66 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     cudaMemcpyAsync(h_ids_, ids_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
     cudaMemcpyAsync(h_conf_, conf_, (size_t) D1 * 4, cudaMemcpyDeviceToHost, s);
     if (cudaGetLastError() != cudaSuccess) { err = "dflash2: draft failed on the device"; return false; }
+    return true;
+}
+
+bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err) {
+    if (sess < 0 || (size_t) sess >= rings_.size() || head_ == nullptr) {
+        err = "dflash2: a draft for a session the drafter does not hold";
+        return false;
+    }
+    if (!has_rings(sess)) { err = "dflash2: a draft for a session without its rings"; return false; }
+    const auto t0 = std::chrono::steady_clock::now();
+    const int B = c_.block, D1 = B - 1;
+    h_meta_[0] = anchor;
+    for (int t = 0; t < B; ++t) h_meta_[1 + 3 * t] = h_meta_[2 + 3 * t] = h_meta_[3 + 3 * t] = (int32_t) (pos + t);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (!mask_x_set_) {   // the mask rows once: a draft gathers only its anchor
+        const std::vector<int32_t> mk((size_t) D1, c_.mask_id);
+        cudaMemcpyAsync(tok_ + 1, mk.data(), (size_t) D1 * 4, cudaMemcpyHostToDevice, s);
+        native_embed()->gather_dev(tok_ + 1, D1, mask_x_, s);
+        mask_x_set_ = true;
+    }
+    // a window keeps drafts (scored tokens), then the anchor: the one kept token the rows may lack
+    if (map_ != nullptr && !ctx_send(&anchor, 1, s, err)) return false;
+    if (!draft_graph_off_ && (size_t) sess < draft_graphs_.size()) {
+        cudaGraphExec_t& ex = draft_graphs_[(size_t) sess];
+        if (ex == nullptr) {
+            if (cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                std::string cerr;
+                const bool ok = record_solo_draft(sess, 0, true, s, cerr);
+                cudaGraph_t graph = nullptr;
+                const cudaError_t ce = cudaStreamEndCapture(s, &graph);
+                if (ok && ce == cudaSuccess && graph != nullptr &&
+                    cudaGraphInstantiateWithFlags(&ex, graph, 0) == cudaSuccess) {
+                    cudaGraphDestroy(graph);
+                    (void) cudaGraphUpload(ex, s);
+                    basalt::log::info("basalt dflash2", "captured solo draft graph for session %d (block=%d, layers=%d)",
+                                      sess, B, c_.layers);
+                } else {
+                    if (graph != nullptr) cudaGraphDestroy(graph);
+                    if (ex != nullptr) { cudaGraphExecDestroy(ex); ex = nullptr; }
+                    (void) cudaGetLastError();
+                    draft_graph_off_ = true;
+                    basalt::log::warn("basalt dflash2", "solo draft graph capture failed (%s): falling back to plain launches",
+                                      ok ? cudaGetErrorString(ce) : cerr.c_str());
+                }
+            } else {
+                (void) cudaGetLastError();
+                draft_graph_off_ = true;
+            }
+        }
+        if (ex != nullptr) {
+            if (cudaGraphLaunch(ex, s) != cudaSuccess) {
+                err = std::string("dflash2: draft graph launch failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            ++rounds;
+            return true;
+        }
+    }
+    if (!record_solo_draft(sess, pos, false, s, err)) return false;
     ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++rounds;
     return true;

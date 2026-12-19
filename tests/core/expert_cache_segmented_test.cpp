@@ -109,6 +109,33 @@ int main() {
         if (!c.grow(c.full_bytes(), err) || c.slots() != kSlots || c.device_slot(0) != first) return fail("tail grow", err);
         if (!check(c, keep / kBlob, kBlob)) return fail("tail head after grow");
     }
+    // combined --vram-elastic segments + elastic KV granule tail: fine-grained tail shrink AND deep head shrink
+    {
+        basalt::core::ExpertCache c;
+        std::string err;
+        constexpr int64_t kTail = 20ll << 20;
+        c.set_segment_bytes(kSeg);
+        c.set_elastic_tail(kTail);
+        if (!c.open(kSlots, 4, 64, kBlob, err)) return fail("combined open", err);
+        if (!c.segmented() || c.elastic_bytes() < kTail - (2ll << 20) || c.elastic_bytes() > kTail)
+            return fail("combined tail size");
+        uint8_t* const first = c.device_slot(0);
+        if (!fill(c, 0, kSlots, kBlob)) return fail("combined fill");
+        // fine shrink inside the granule tail
+        const int64_t keep_tail = c.full_bytes() - c.elastic_bytes() / 2;
+        if (!c.shrink(keep_tail, err) || c.mapped_bytes() > keep_tail + (2ll << 20) || c.mapped_bytes() < keep_tail)
+            return fail("combined tail shrink", err);
+        if (!check(c, c.slots(), kBlob)) return fail("combined tail kept");
+        // deep shrink past the tail into the kSeg head
+        if (!c.shrink(30ll << 20, err) || c.slots() != 32 || c.mapped_bytes() != 32ll << 20)
+            return fail("combined head shrink", err);
+        if (c.device_slot(0) != first || !check(c, 32, kBlob)) return fail("combined head kept");
+        // full grow back across head + tail
+        if (!c.grow(c.full_bytes(), err) || c.slots() != kSlots || c.device_slot(0) != first)
+            return fail("combined grow", err);
+        if (!check(c, 32, kBlob) || !fill(c, 32, kSlots, kBlob) || !check(c, kSlots, kBlob))
+            return fail("combined post-grow");
+    }
     // the default (no segment size): one allocation, shrink refused
     basalt::core::ExpertCache d;
     std::string err;

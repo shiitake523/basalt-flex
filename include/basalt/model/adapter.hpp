@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/vram_evict.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -169,6 +170,28 @@ struct ImageGrid {
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
+/// A change of the RAM expert tier (set_ram_budget): to `budget_mib` (< 0: none, the figures only); `step_mib` > 0 gives
+/// back at most that much now (a stepped shrink at decode window ends); `shrink_only` refuses a budget above the tier.
+struct RamChange {
+    int64_t budget_mib = -1;
+    int64_t step_mib = 0;
+    bool shrink_only = false;
+    int64_t reclaim_cache_mib = 0;  ///< idle only, separate from the resident tier budget
+};
+
+/// A change of the VRAM reserve (set_vram_change, P7-N2-3D): `reserve_mib` (< 0: the start's) and, for the experts a
+/// shrink gives up that have no RAM copy, where they go (basalt/core/vram_evict.hpp) with `margin_mib` kept free
+/// (< 0: the engine's default for the mode).
+struct VramChange {
+    int64_t reserve_mib = -1;
+    basalt::core::VramEvict evict = basalt::core::VramEvict::Auto;
+    int64_t margin_mib = -1;
+    bool explicit_evict = false;   ///< evict= or margin= was given (a model without the choice refuses those)
+    /// P7-N2-4 (`VRAM homes`): no resize at all - only the RAM homes of the experts a VRAM shrink gave up are handed
+    /// back (they are read from the model file again); the expert cache keeps its size whatever the free VRAM is.
+    bool homes_only = false;
+};
+
 class ModelSession {
 public:
     virtual ~ModelSession() = default;
@@ -330,6 +353,20 @@ public:
     /// What the session leaves free on the main card from now on (`mib` < 0: the start's reserve), through prompts and
     /// images too; its VRAM use is resized to that now. The slots it holds now.
     virtual Result set_vram_reserve(int64_t mib, int64_t& expert_slots) { (void) mib; (void) expert_slots; return {Status::NotImplemented, "this model cannot give VRAM back"}; }
+    /// set_vram_reserve with the choice of where the given-up experts go; `reply` gets the model's own VRAM line (empty:
+    /// the caller writes the plain one).  A model without the choice takes the plain reserve and refuses evict=/margin=.
+    virtual Result set_vram_change(const VramChange& c, int64_t& expert_slots, std::string& reply) {
+        reply.clear();
+        if (c.explicit_evict) return {Status::NotImplemented, "this model has no choice of where the experts go (evict=)"};
+        return set_vram_reserve(c.reserve_mib, expert_slots);
+    }
+    /// Between requests or at a decode window's end (RAM_MID): the RAM tier of the routed experts grows or shrinks to
+    /// `c.budget_mib` (< 0: no change); `reply` gets the one `RAM status=ok ...` line.  The KV cache and the
+    /// conversations are not touched.
+    virtual Result set_ram_budget(const RamChange& c, std::string& reply) {
+        (void) c; (void) reply;
+        return {Status::NotImplemented, "this model cannot resize its RAM expert tier"};
+    }
     /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its size, which
     /// a checkpoint's host buffer takes, and the device regions it lives in (packed in this order into the checkpoint's
     /// bytes, the same list whatever the position) with the stream the session works on: the shared engine copies them
