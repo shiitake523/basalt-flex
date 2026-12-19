@@ -17,6 +17,7 @@
 #include "basalt/core/device.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/draft_cum.hpp"
+#include "adapt_policy.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/core/conversation_memory.hpp"
@@ -143,7 +144,9 @@ bool checkpoint_save(ConvCheckpoint& c, const basalt::core::SessionState& ss, co
 bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer);
+                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer,
+                            const basalt::core::FileExpertSource* src = nullptr,
+                            const AdaptPolicyConfig& cfg = {});
 
 
 class QfnSession;
@@ -408,11 +411,20 @@ private:
     bool logit_hash{};
     std::vector<float> lh_buf{};
     bool batch_adapt{};
+    AdaptPolicyConfig adapt_policy{};
+    bool prompt_seeded_{false};
     int64_t ba_win{};
     int64_t ba_swaps{};
+    int64_t ba_ram_swaps{};
+    int64_t ba_ssd_swaps{};
     int64_t ba_rounds{};
     int64_t ba_swaps_l{};
     int64_t ba_rounds_l{};
+    int64_t ba_swaps_256{};
+    int64_t ba_ram_swaps_256{};
+    int64_t ba_ssd_swaps_256{};
+    int64_t ba_rounds_256{};
+    int64_t ba_noplace_256{};
     int64_t ba_h_l{};
     int64_t ba_m_l{};
     int64_t ba_noplace{};   // the batch rounds' swaps deferred for want of a free RAM place

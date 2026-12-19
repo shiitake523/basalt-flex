@@ -2029,6 +2029,12 @@ add_executable(adapt_fail_closed_test tests/models/qwen4exp/adapt_fail_closed_te
 target_include_directories(adapt_fail_closed_test PRIVATE src)
 basalt_embed_manifest(adapt_fail_closed_test)
 basalt_cpu_test(NAME adapt_fail_closed_test COMMAND adapt_fail_closed_test)
+
+# P8-4 adaptive expert policy (tier-aware hysteresis, SSD cap, expanded prompt seeding; no GPU)
+add_executable(adapt_policy_test tests/models/qwen4exp/adapt_policy_test.cpp)
+target_include_directories(adapt_policy_test PRIVATE src)
+basalt_embed_manifest(adapt_policy_test)
+basalt_cpu_test(NAME adapt_policy_test COMMAND adapt_policy_test)
 add_executable(file_reads_test tests/core/file_reads_test.cpp src/core/file_reads.cpp)
 target_include_directories(file_reads_test PRIVATE include)
 target_compile_definitions(file_reads_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")

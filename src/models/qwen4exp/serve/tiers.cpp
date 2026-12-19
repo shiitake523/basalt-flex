@@ -22,25 +22,13 @@ bool sync_event(cudaEvent_t ev, const char* what) {
 // of the rest only the kSeedTop with the most prompt entries are (a peer-held one weighs kSeedPeerWeight, since it
 // costs less to leave where it is than a CPU one).
 void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer) {
-    constexpr double kSeedTokens = 64.0;
-    constexpr float kSeedKeep = 0.3f, kSeedPeerWeight = 0.35f;
-    constexpr size_t kSeedTop = 32;
-    if (tokens <= 0 || usage.empty() || hist.size() != usage.size() || host_res.size() != usage.size()) return;
-    std::vector<uint8_t> allow(hist.size(), 1);
-    std::vector<std::pair<float, size_t>> rank;
-    for (size_t i = 0; i < hist.size(); ++i) {
-        if (hist[i] == 0 || host_res[i] >= 0) continue;
-        allow[i] = 0;
-        const bool on_peer = peer.valid() && peer.has((int64_t) i / n_expert, (int64_t) i % n_expert);
-        rank.emplace_back((float) hist[i] * (on_peer ? kSeedPeerWeight : 1.0f), i);
-    }
-    const size_t k = std::min(rank.size(), kSeedTop);
-    std::partial_sort(rank.begin(), rank.begin() + (ptrdiff_t) k, rank.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
-    for (size_t j = 0; j < k; ++j) allow[rank[j].second] = 1;
-    const float scale = (float) (kSeedTokens / (double) tokens);
-    for (size_t i = 0; i < hist.size(); ++i) usage[i] = usage[i] * kSeedKeep + (allow[i] ? scale * (float) hist[i] : 0.0f);
+                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer,
+                            const basalt::core::FileExpertSource* src, const AdaptPolicyConfig& cfg) {
+    seed_usage_with_policy(
+        usage, hist, tokens, host_res, n_expert,
+        [&](int64_t l, int64_t e) { return peer.valid() && peer.has(l, e); },
+        [&](int64_t l, int64_t e) { return src != nullptr && src->has_resident(l, e); },
+        cfg);
 }
 
 // The same with free places of the RAM copy instead of exchange buffers (see FileExpertSource::set_spares): each
@@ -167,16 +155,22 @@ void QfnEngine::rank_swaps(std::vector<Swap>& swaps, bool across) {
         // residents to choose from, a missing expert is a candidate at a lower count.  An expert the peer tier
         // holds ranks lower by the promotion margin, as in the per-layer rounds, and the resident it replaces
         // takes its peer slot.
-        struct Ent { float u; int32_t rank, layer, e; };
+        struct Ent { float u, raw_u; int32_t rank, layer, e; bool on_ram, on_peer; };
         std::vector<Ent> cand, vict;
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const float* u = drive.d.usage.data() + l * g.n_expert;
             const int32_t* r = host_res.data() + l * g.n_expert;
             for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                 const int32_t rk = prof_rank[(size_t) (l * g.n_expert + e)];
-                if (r[e] >= 0) vict.push_back({u[e], rk, (int32_t) l, e});
-                else if (u[e] >= 1.5f)
-                    cand.push_back({peer.valid() && peer.has(l, e) ? u[e] - promote_margin : u[e], rk, (int32_t) l, e});
+                if (r[e] >= 0) {
+                    vict.push_back({u[e], u[e], rk, (int32_t) l, e, false, false});
+                } else {
+                    const bool on_peer = peer.valid() && peer.has(l, e);
+                    const bool on_ram = adapt_policy.tier_aware && src.has_resident(l, e);
+                    float score = 0.0f;
+                    if (tier_aware_candidate_ok(u[e], on_ram, on_peer, promote_margin, adapt_policy, score))
+                        cand.push_back({score, u[e], rk, (int32_t) l, e, on_ram, on_peer});
+                }
             }
         }
         if (cand.empty() || vict.empty()) return;
@@ -188,10 +182,7 @@ void QfnEngine::rank_swaps(std::vector<Swap>& swaps, bool across) {
         std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(), [&](const Ent& a, const Ent& b) {
             return a.u != b.u ? a.u < b.u : key(a) > key(b);
         });
-        for (size_t i = 0; i < nc; ++i) {
-            if (cand[i].u < vict[i].u + 1.5f) break;
-            swaps.push_back({cand[i].u - vict[i].u, cand[i].layer, cand[i].e, vict[i].e, vict[i].layer});
-        }
+        tier_aware_pair_swaps(cand, vict, nc, adapt_policy, swaps);
         std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
         return;
     }
@@ -245,7 +236,8 @@ void QfnEngine::rank_once(std::vector<Swap>& swaps, size_t room) {
             const size_t i = (size_t) (l * g.n_expert + e);
             if (r[e] >= 0) {
                 if (!taken[i] && u[e] < 1.5f - once_bar) vict.push_back({u[e], prof_rank[i], (int32_t) l, e});
-            } else if (u[e] >= once_bar && u[e] < 1.5f && !(peer.valid() && peer.has(l, e))) {
+            } else if (u[e] >= once_bar && u[e] < 1.5f && !(peer.valid() && peer.has(l, e)) &&
+                       tier_aware_allow_once(src.has_resident(l, e), adapt_policy)) {
                 cand.push_back({u[e], prof_rank[i], (int32_t) l, e});
             }
         }
@@ -394,7 +386,14 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
     const size_t base = (size_t) o.adapt_swaps;
     const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
     xq_saturated = n_ranked >= base * (size_t) kSatRatio;
-    if (swaps.size() > cap) swaps.resize(cap);
+    if (adapt_policy.tier_aware) {
+        tier_aware_filter_swaps(
+            swaps,
+            [&](int32_t l, int32_t e) { return src.has_resident(l, e) || (peer.valid() && peer.has(l, e)); },
+            cap, adapt_policy.ssd_swaps_cap);
+    } else if (swaps.size() > cap) {
+        swaps.resize(cap);
+    }
     // a round with base share to spare spends it on experts routed about once lately
     if (xq_across && swaps.size() < base) rank_once(swaps, std::min(base - swaps.size(), kOnceSwaps));
     xq.clear();
@@ -488,6 +487,10 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
         if (!plan(swaps[i])) { rollback_xq(); return false; }
     }
     xq_swapped += (int64_t) xq.size();
+    for (const XSwap& x : xq) {
+        if (x.xchg || x.p2p || src.has_resident(x.layer, x.in)) ++ba_ram_swaps;
+        else ++ba_ssd_swaps;
+    }
     xq_noplace += (int64_t) n_noplace;
     if (!xq.empty()) {
         xq_error = cudaEventRecord(adapt_ev, adapt_stream);
@@ -737,6 +740,14 @@ int QfnEngine::init_tiers() {
     // window's gate/up launches wait for their own layer's incoming copies (the landed words below), so the loop
     // does not, and where an expert runs depends only on the window count, as with the plain rounds.
     adapt_fast = !multi_gpu;
+    adapt_policy = AdaptPolicyConfig{};
+    adapt_policy.tier_aware = basalt::core::exp_flag("adapt_tier_aware", 1) != 0;
+    adapt_policy.prompt_seed = basalt::core::exp_flag("adapt_prompt_seed", 0) != 0;
+    if (const int64_t ssd_cap = basalt::core::exp_flag("adapt_ssd_cap", 0); ssd_cap > 0)
+        adapt_policy.ssd_swaps_cap = (size_t) ssd_cap;
+    basalt::log::info("basalt serve", "adaptive policy: tier_aware=%d (ssd_cap=%zu) prompt_seed=%d (top=%zu)",
+                      adapt_policy.tier_aware ? 1 : 0, adapt_policy.ssd_swaps_cap,
+                      adapt_policy.prompt_seed ? 1 : 0, adapt_policy.prompt_seed_top);
     // Its rounds come every --adapt-every windows, so the counts decay less per round than the plain default
     // (--adapt-decay when given, else 0.85): the routing counts stay large enough for the thresholds and the peer
     // margin.

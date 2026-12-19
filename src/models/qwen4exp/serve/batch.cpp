@@ -50,6 +50,17 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         if (!pr.empty()) basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
         basalt::log::info("basalt batch", "per window: %.2f slots, %.2f tokens kept, %.2f drafts offered, %.2f accepted",
                           (double) bt_slotwin / w, (double) bt_tokens / w, (double) bt_dr_off / w, (double) bt_dr_acc / w);
+        if (batch_adapt) {
+            basalt::log::info("basalt batch adapt", "256w stats: rounds=%lld swaps=%lld (ram=%lld ssd=%lld) noplace=%lld",
+                              (long long) (ba_rounds - ba_rounds_256), (long long) (ba_swaps - ba_swaps_256),
+                              (long long) (ba_ram_swaps - ba_ram_swaps_256), (long long) (ba_ssd_swaps - ba_ssd_swaps_256),
+                              (long long) (ba_noplace - ba_noplace_256));
+            ba_rounds_256 = ba_rounds;
+            ba_swaps_256 = ba_swaps;
+            ba_ram_swaps_256 = ba_ram_swaps;
+            ba_ssd_swaps_256 = ba_ssd_swaps;
+            ba_noplace_256 = ba_noplace;
+        }
         bt_slotwin = bt_tokens = bt_dr_off = bt_dr_acc = 0;
         bt_windows = bt_rows = 0;
         bt_run = bt_commit = bt_draft = bt_gap = bt_up = 0;
@@ -86,7 +97,8 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                         }
                     acted = true;
                 }
-            } else if (ba_win % every == 0) {
+            } else if (ba_win % every == 0 || (adapt_policy.prompt_seed && prompt_seeded_)) {
+                prompt_seeded_ = false;
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
                 ba_swaps += (int64_t) xq.size();
