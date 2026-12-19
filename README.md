@@ -6,29 +6,40 @@ This is an unofficial fork of [jesdga95/basalt](https://github.com/jesdga95/basa
 
 ## Verification scope
 
-- **Verified on this published revision (`qwen4exp`, Windows 11, RTX 5070 12 GiB, 32 GiB RAM, single active request):**
-  - Full 3-seed × 12-condition speed/accuracy comparison against the official prebuilt Windows release of upstream **Basalt `v0.9.0` (`1db71e3f`)** on a custom 20-task suite (720 responses).
+- **Verified on this published revision (`qwen4exp`, Windows 11, RTX 5070 12 GiB at 250 W stock power limit, 32 GiB RAM, single active request):**
+  - Full 3-seed × 12-condition speed/accuracy comparison against the official prebuilt Windows release of upstream **Basalt `v0.9.0` (`e013a79b`)** on a custom 20-task suite (720 responses).
   - 16k and 32k long-context extraction across 3 consecutive rounds with elastic KV and low-pinned auto-prefill capping enabled.
   - Single-process live VRAM/RAM resizing (`/v1/vram`, `/v1/ram`), background mid-decode RAM growth (`POST /v1/ram/grow`, Mode B under DFlash2 `spec=8` with automatic tier-aware guard), mid-decode RAM shrink (`RAM_MID`), zero-command `RAM_FREE` deferred-free completion notices, busy HTTP 409 guard, and idle expert-count round-trip switching (`8 → 6 → 4 → 8`) with zero model reloads.
   - DFlash2 phase-boundary sampling (`thinking_sampling` / `answer_sampling`) and CPU/CUDA parity regression suites (134 CTest CPU tests, 49 GPU parity/regression targets, 393/394 Python `serve` unit tests; the 1 skipped check is the extensionless `bin/basalt` lookup on Windows, verified separately against `bin/basalt.exe` with 115/115 flags matching).
 - **Not verified as part of this published release:**
+  - Upstream `basalt-bench` ABBA alternating runs or the upstream BF16-reference quality suite (`KLD`, `top-1` agreement, `PPL ratio`), including KLD impact of reduced active expert counts (`k=6`, `k=4`).
   - Long-duration autonomous memory arbitration, concurrent multi-request serving (`--max-running > 1`), or simultaneous coexistence with external GPU applications / multimodal retrieval pipelines.
   - General model-quality improvement or non-inferiority across standardized public leaderboards.
 
 ## Measured highlights (3-seed comparison vs. official upstream `v0.9.0`)
 
-Measured on Windows 11, Core i7-14700, RTX 5070 (12 GiB), 32 GiB RAM with Qwen4-35B-A3B-Uncensored-NVFP4, DFlash2 (`spec=8`), `ctx=65536` INT8 KV, `resident-budget-gib=1.0`, `vram-reserve-mib=1536`, `reasoning_effort=high`, and 20 custom high-difficulty tasks repeated over 3 seeds (`42, 101, 202` = 60 tasks/condition). Shared upstream-supported `--exp` flags (`hc_pf_next=1,head_pf=8,commit_early=1`) were aligned on both binaries; the fork enabled its published fork-only flags (`elastic_kv_vram=1,solo_stage=0,df_rule=0,nvfp4_tc_mix=1,ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25`) and default-on tier-aware swapping. Zero task errors, zero CUDA errors, and zero unintended graph recaptures across all 720 Part 1 responses.
+Measured on Windows 11, Core i7-14700, RTX 5070 (12 GiB, 250 W stock power limit, driver 610.88), 32 GiB RAM with Qwen4-35B-A3B-Uncensored-NVFP4, DFlash2 (`spec=8`), `ctx=65536` INT8 KV, `resident-budget-gib=1.0`, `vram-reserve-mib=1536`, `reasoning_effort=high`, and 20 custom high-difficulty tasks repeated over 3 seeds (`42, 101, 202` = 60 tasks/condition). Shared upstream-supported `--exp` flags (`hc_pf_next=1,head_pf=8,commit_early=1`) were aligned on both binaries; the fork enabled its published fork-only flags (`elastic_kv_vram=1,solo_stage=0,df_rule=0,nvfp4_tc_mix=1,ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25`) and default-on tier-aware swapping. Zero task errors, zero CUDA errors, and zero unintended graph recaptures across all 720 Part 1 responses.
 
-| Configuration | Pass (60) | Decode mean | vs. `v0.9.0` | Token-weighted | Wall / run | s / correct | Notes |
-|---|---:|---:|---:|---:|---:|---:|---|
-| Official `v0.9.0` (`k=8, off`) | 42/60 (70.0%) | 189.7 tok/s | baseline | 196.8 tok/s | 251.2 s | 17.94 | Prebuilt `v0.9.0` (`1db71e3f`), shared `--exp` |
-| Fork `k=8, off` | 42/60 (70.0%) | 255.7 tok/s | +34.8% | 265.3 (+34.8%) | 173.3 s | 12.38 | Published fork config, same sampling |
-| **Fork `k=6, precise` (`token_alpha`)** | **42/60 (70.0%)** | **310.9 tok/s** | **+63.9%** | **321.1 (+63.2%)** | **163.0 s** | **11.65** | Best overall efficiency (-35.1% s/correct) |
-| Fork `k=4, balanced` (`token_alpha`) | 46/60 (76.7%) | 325.4 tok/s | +71.6% | 321.4 (+63.3%) | 226.6 s | 14.78 | Highest score in this suite; longer traces |
-| Fork `k=4, precise` (`token_alpha`) | 41/60 (68.3%) | 343.3 tok/s | +81.0% | 347.4 (+76.5%) | 205.6 s | 15.05 | Fastest decode; longer traces |
-| Fork `k=12, precise` (`token_alpha`) | 34/60 (56.7%) | 208.3 tok/s | +9.8% | 218.3 (+11.0%) | 175.7 s | 15.50 | Experimental (`k=12/16` reduced accuracy) |
+### Engine / configuration gain (same active experts `k=8`, same sampling)
 
-- **How to read the table:** Speed deltas reflect the **published fork configuration as a whole** (including fork-only Windows AVX2/VNNI NVFP4 CPU kernels, elastic KV, and tier-aware swapping), not the isolated effect of a single change. Excluding `M1` (where `v0.9.0` showed ~10 s cold TTFT across all 3 seeds), the 19-task mean decode remains **+31.5%** at `k=8, off` (`256.4` vs. `195.0 tok/s`) and **+60.2%** at `k=6, precise` (`312.3 tok/s`). Official `v0.9.0` folds short prompts into decode windows (`--short-read`), so short-prompt prefill rates are omitted from Part 1 and compared cleanly on long contexts in Part 2. Pass counts come from a custom 20-task × 3-seed suite and do **not** prove general capability improvement or non-inferiority.
+| Configuration | Pass (60) | Decode mean | vs. `v0.9.0` | 3-seed range | Token-weighted | Wall / run | s / correct | Notes |
+|---|---:|---:|---:|---|---:|---:|---:|---|
+| Official `v0.9.0` (`k=8, off`) | 42/60 (70.0%) | 189.7 tok/s | baseline | 181.7–195.1 | 196.8 tok/s | 251.2 s | 17.94 | Prebuilt `v0.9.0` (`e013a79b`), shared `--exp` |
+| **Fork `k=8, off`** | **42/60 (70.0%)** | **255.7 tok/s** | **+34.8%** | **248.6–260.8** | **265.3 (+34.8%)** | **173.3 s** | **12.38** | Same `k=8` & sampling; published fork config |
+
+### Optional active-expert reduction / expansion (`k ≠ 8`, approximate speed–quality trade-off)
+
+Changing `k` alters the model computation (fewer or more routed experts per token) and is **not** a pure engine-only speedup.
+
+| Configuration | Pass (60) | Decode mean | vs. `v0.9.0` | 3-seed range | Token-weighted | Wall / run | s / correct | Notes |
+|---|---:|---:|---:|---|---:|---:|---:|---|
+| **Fork `k=6, precise` (`token_alpha`)** | **42/60 (70.0%)** | **310.9 tok/s** | **+63.9%** | **308.4–312.9** | **321.1 (+63.2%)** | **163.0 s** | **11.65** | Best overall efficiency (-35.1% s/correct) |
+| Fork `k=4, balanced` (`token_alpha`) | 46/60 (76.7%) | 325.4 tok/s | +71.6% | 320.7–329.7 | 321.4 (+63.3%) | 226.6 s | 14.78 | Highest pass count here (within noise; longer traces) |
+| Fork `k=4, precise` (`token_alpha`) | 41/60 (68.3%) | 343.3 tok/s | +81.0% | 333.5–349.6 | 347.4 (+76.5%) | 205.6 s | 15.05 | Fastest decode; longer traces |
+| Fork `k=12, precise` (`token_alpha`) | 34/60 (56.7%) | 208.3 tok/s | +9.8% | 204.5–210.6 | 218.3 (+11.0%) | 175.7 s | 15.50 | Experimental (`k=12/16` reduced accuracy) |
+
+- **How to read the tables:** The same-`k` (`k=8, off`) speedup (**+34.8%**) reflects the **published fork configuration as a whole** (including fork-only Windows AVX2/VNNI NVFP4 CPU kernels, elastic KV, and tier-aware swapping), not an isolated ablation of any single change. Excluding `M1` (where `v0.9.0` showed ~10 s cold TTFT across all 3 seeds), the 19-task mean decode remains **+31.5%** at `k=8, off` (`256.4` vs. `195.0 tok/s`) and **+60.2%** at `k=6, precise` (`312.3 tok/s`). Official `v0.9.0` folds short prompts into decode windows (`--short-read`), so short-prompt prefill rates are omitted from Part 1 and compared cleanly on long contexts in Part 2.
+- **Statistical uncertainty on pass counts:** On 60 trials (20 custom tasks repeated across 3 seeds, so trials are correlated by task), `42/60` (`70.0%`) has a wide 95% confidence interval (~58%–80%), and differences such as `46/60` vs. `42/60` are **not statistically significant** (`p ≈ 0.4`). Pass counts do **not** prove general capability improvement or non-inferiority; verify on your own prompts before reducing `k`.
 - **Initial GPU expert slots:** At `k=8, off`, the fork started Part 1 with 3,726–3,736 slots vs. 3,387–3,397 for `v0.9.0` across the three seeds. Part 2 started with 3,728 vs. 3,389. The difference was **+339 slots** in each paired run.
 - **Long context (16k / 32k, 3 consecutive rounds each):** All three tested configurations passed **6/6 (100%)**. Low-pinned bare `--prefill auto` capping (`16384` tokens → `11008 × 3` at 32k) brought Fork 32k prefill to parity/slightly above `v0.9.0` (3-round mean **11,645 / 11,790** vs. **11,351 tok/s**). For total wall time, **`k=6, precise`** beat `v0.9.0` on both lengths (16k mean **3.45 vs. 4.10 s**, median **3.21 vs. 3.84 s**; 32k mean **3.84 vs. 3.96 s**, median **3.80 vs. 3.89 s**). **`k=8, off`** was faster at 16k (mean **3.88 vs. 4.10 s**) and slower at 32k (mean **4.51 vs. 3.96 s**) due to lower long-context decode (`176.2` vs. `215.0 tok/s`), while `v0.9.0` kept higher 16k prefill (3-round mean, including R1, `9,453` vs. `7,387 tok/s`).
 - **Single-process elasticity & all-in-one verification (0 reloads):**
