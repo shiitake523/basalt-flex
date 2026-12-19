@@ -82,6 +82,8 @@ BEST_MAX_READ_TOK_S = 200000  # a prompt read faster than this pairs the wrong t
 RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean with the span floored
 # diagnostics, off unless the server flag sets them
 DEBUG = False            # --debug: one line per request plus the raw model text
+ALLOWED_EXPERT_COUNTS = (4, 6, 8, 12, 16)
+ALLOWED_EXPERT_NORMS = ("none", "token_alpha")
 
 
 class Service:
@@ -92,6 +94,8 @@ class Service:
     external_sleep = False                              # only an explicit wake may take the GPU back
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
+    expert_switching = False                            # POST /v1/expert is running (blocks new generations)
+    expert_error = None                                 # last error string from POST /v1/expert (or None)
 
     def model_entry(self) -> dict:
         """This model's row in /v1/models."""
@@ -205,6 +209,9 @@ class Service:
         self.ram_applied: dict | None = None            # the last one applied: {"resident_budget_mib": ..., "at": ...}
         self.ram_error: str | None = None               # why the last queued one was refused by the engine
         self.ram_worker: threading.Thread | None = None
+        self.expert_cv = threading.Condition()          # guards idle-only POST /v1/expert switching
+        self.expert_switching = False
+        self.expert_error: str | None = None
         self.stopping = threading.Event()               # set at shutdown: nothing starts the engine again
         self.embeddings = threading.local()           # this request's image embeddings file
         self.api_key = ""                              # when set, /v1/* requires it
@@ -948,6 +955,90 @@ class Service:
             raise ValueError("this engine cannot dump a trace")
         return self.engine.trace()
 
+    def _expert_gate(self, cancel):
+        """Block new generation starts while POST /v1/expert is switching active_k; sends keep-alives."""
+        cv = getattr(self, "expert_cv", None)
+        if cv is None:
+            return True
+        while True:
+            with cv:
+                if not self.expert_switching:
+                    return True
+                cv.wait(timeout=QUEUE_BEAT_S)
+                if not self.expert_switching:
+                    return True
+            if cancel.is_set():
+                return False
+            yield "ping", None
+
+    def expert(self, expert_count: int, expert_norm: str | None = None) -> dict:
+        """POST /v1/expert: idle-only switch of active routed expert count (4/6/8/12/16) and norm."""
+        if isinstance(expert_count, bool) or not isinstance(expert_count, int) or expert_count not in ALLOWED_EXPERT_COUNTS:
+            raise ValueError(f"expert_count: expected one of {list(ALLOWED_EXPERT_COUNTS)}, not {expert_count!r}")
+        if expert_norm is not None and (not isinstance(expert_norm, str) or expert_norm not in ALLOWED_EXPERT_NORMS):
+            raise ValueError(f"expert_norm: expected one of {list(ALLOWED_EXPERT_NORMS)} or null, not {expert_norm!r}")
+        if self.loading:
+            raise ModelBusy("cannot switch expert count while the model is loading")
+        if not self.loaded():
+            raise ModelBusy("cannot switch expert count while the model is not loaded")
+        if getattr(self.engine, "asleep", False) is True:
+            raise ModelBusy("cannot switch expert count while the model is asleep")
+        info = getattr(self.engine, "info", {}) or {}
+        if not hasattr(self.engine, "expert") or not info.get("expert_switch"):
+            raise ValueError("this engine does not support dynamic expert switching")
+        trained = info.get("trained_expert_count")
+        trained_k = trained if isinstance(trained, int) and trained > 0 else 8
+        resolved_norm = expert_norm if expert_norm is not None else ("none" if expert_count == trained_k else "token_alpha")
+        if expert_count == trained_k:
+            resolved_norm = "none"
+
+        cv = getattr(self, "expert_cv", None)
+        if cv is None:
+            cv = self.expert_cv = threading.Condition()
+        with cv:
+            if self.expert_switching:
+                raise ModelBusy("another expert switch is already in progress")
+            with self.status_lock:
+                if self.live_reqs or self.status.get("busy") or self.waiting:
+                    raise ModelBusy("cannot switch expert count while a request is running")
+            self.expert_switching = True
+
+        ctl = None
+        got_fifo = False
+        got_ctl = False
+        try:
+            got_fifo = self.fifo.acquire(blocking=False)
+            if not got_fifo:
+                raise ModelBusy("cannot switch expert count while a request is running")
+            ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
+            if ctl is not None:
+                got_ctl = ctl.acquire(blocking=False)
+                if not got_ctl:
+                    raise ModelBusy("cannot switch expert count while a request is running")
+            with self.status_lock:
+                if self.live_reqs or self.status.get("busy") or self.waiting:
+                    raise ModelBusy("cannot switch expert count while a request is running")
+            if self.loading or not self.loaded() or getattr(self.engine, "asleep", False) is True:
+                raise ModelBusy("cannot switch expert count while the model is not idle")
+            out = self.engine.expert(expert_count, resolved_norm)
+            with cv:
+                self.expert_error = None
+            return out
+        except ModelBusy:
+            raise
+        except Exception as exc:
+            with cv:
+                self.expert_error = str(exc)
+            raise
+        finally:
+            if got_ctl and ctl is not None:
+                ctl.release()
+            if got_fifo:
+                self.fifo.release()
+            with cv:
+                self.expert_switching = False
+                cv.notify_all()
+
     def _say_died(self, e: Exception) -> None:
         """Print the server-window line for an engine that ended mid-request."""
         note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
@@ -1526,20 +1617,28 @@ class Service:
 
         busy, ctx = bool(s.get("busy")), self.engine.max_context
         images = self.vision is not None
+        info = getattr(self.engine, "info", {}) or {}
         return {
             "service": "basalt", "model": self.model,
             "loaded": self.loaded(), "loading": self.loading, "load": self.load_progress(), "asleep": getattr(self.engine, "asleep", False) is True,
             "auto_load": hasattr(self.engine, "restart") and not self.external_sleep,
             "external_sleep": self.external_sleep,
             "load_gate": self.load_gate.status(),
+            "expert_count": info.get("expert_count"),
+            "trained_expert_count": info.get("trained_expert_count"),
+            "expert_norm": info.get("expert_norm"),
+            "expert_switching": bool(getattr(self, "expert_switching", False)),
+            "expert_error": getattr(self, "expert_error", None),
+            "expert_switch": bool(info.get("expert_switch")) and hasattr(self.engine, "expert"),
+            "allowed_expert_counts": list(ALLOWED_EXPERT_COUNTS),
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
-            "engine": (getattr(self.engine, "info", {}) or {}).get("version"),
+            "engine": info.get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             # the cells of K/V all sessions together can hold before a request is refused (None: no elastic KV)
             "context": {"native": ctx, "max_positions": ctx,
-                        "elastic_kv_ceiling": (getattr(self.engine, "info", {}) or {}).get("elastic_kv_ceiling")},
+                        "elastic_kv_ceiling": info.get("elastic_kv_ceiling")},
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             "requested": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             **self.scheduler()},
@@ -1548,8 +1647,8 @@ class Service:
             "activity": {"requests": self.requests_done + int(busy), "in_flight": int(busy) + int(s.get("queued") or 0),
                          "last_request_at": int(last_at) if last_at else None},
             "last_timings": last_t,
-            "vram": dict((getattr(self.engine, "info", {}) or {}).get("vram") or {},
-                         elastic=bool((getattr(self.engine, "info", {}) or {}).get("vram_elastic")),
+            "vram": dict(info.get("vram") or {},
+                         elastic=bool(info.get("vram_elastic")),
                          **self.vram_state()),
             "ram": self.ram_state(),
             "machine": {
@@ -2026,6 +2125,8 @@ class Service:
                 open_gate = yield from self._vram_gate(cancel)   # a queued VRAM resize goes first
                 if open_gate:
                     open_gate = yield from self._ram_gate(cancel)   # then a queued RAM resize
+                if open_gate:
+                    open_gate = yield from self._expert_gate(cancel)  # then an in-progress expert switch
             except BaseException:                        # the consumer closed us at a ping: no longer queued
                 with self.status_lock:
                     self.status["queued"] -= 1
@@ -2635,6 +2736,8 @@ class Service:
                 open_gate = yield from self._vram_gate(cancel)
                 if open_gate:
                     open_gate = yield from self._ram_gate(cancel)
+                if open_gate:
+                    open_gate = yield from self._expert_gate(cancel)
             except BaseException:
                 with self.status_lock:
                     self.status["queued"] -= 1

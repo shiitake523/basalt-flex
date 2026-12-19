@@ -503,6 +503,11 @@ class Router:
         """POST /v1/trace: the shown model's flight recorder dump."""
         return self.shown().trace()
 
+    def expert(self, expert_count: int, expert_norm: str | None = None):
+        """POST /v1/expert: idle-only switch of active routed expert count and norm."""
+        active = self.shown()
+        return active.expert(expert_count, expert_norm)
+
     def start_telemetry(self) -> None:
         """One hardware sampler over the cards of every model; the speeds are the shown model's."""
         current = getattr(self.shared, "telemetry", None)

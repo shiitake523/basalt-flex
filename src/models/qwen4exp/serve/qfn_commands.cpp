@@ -126,6 +126,7 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
                           std::chrono::duration<double, std::milli>(Clock::now() - tp).count());
     }
     slots_now = gpu_slots();
+    if (verr.empty()) asleep_ = down;
     return verr.empty();
 }
 
@@ -140,6 +141,299 @@ bool QfnEngine::vram_change(const basalt::model::VramChange& c, int64_t& slots_n
                                  false, &reply, &c);
     slots_now = gpu_slots();
     return ok;
+}
+
+void QfnEngine::teardown_k_workspaces() {
+    ver.reset();
+    if (n_stages > 1) {
+        if (split_same) ver_same.reset();
+        for (auto& st : stages) {
+            const basalt::core::OnDevice on(st->dev);
+            st->ver.reset();
+            if (pipe_on) st->ver_b.reset();
+        }
+        if (pipe_on) ver_b.reset();
+    }
+    for (auto& st : stages) {
+        const basalt::core::OnDevice on(st->dev);
+        st->sp.reset();
+    }
+    sp.reset();
+    for (auto& ps : pstages) {
+        const basalt::core::OnDevice on(ps->dev);
+        ps->sp.reset();
+    }
+    release_kept_own();
+    batch_graphs_warm = false;
+    std::string ignore_err;
+    (void) cards_idle("EXPERT teardown", ignore_err);
+}
+
+bool QfnEngine::rebuild_k_workspaces(int64_t target_k, basalt::core::ModelGeometry::ExpertNorm target_norm, std::string& e) {
+    using ExpertNorm = basalt::core::ModelGeometry::ExpertNorm;
+    g.active_k = target_k;
+    g.expert_norm = (target_k == g.trained_expert_used()) ? ExpertNorm::None : target_norm;
+    ss.k = target_k;
+    for (auto& st : stages) st->ss.k = target_k;
+    for (auto& vec : bslot_ss)
+        for (auto& u : vec)
+            if (u) u->k = target_k;
+    for (auto& rv : rviews) rv.k = target_k;
+    for (auto& svs : sviews)
+        for (auto& sv : svs) sv.k = target_k;
+
+    // 1) Re-initialize prompt path(s) sized for target_k without shrinking the GPU expert cache.
+    if (any_loan && !pf_parts.empty()) {
+        int64_t chunk = chunk_full > 0 ? chunk_full : o.prefill_chunk;
+        if (pf_parts[0].first >= 0) {
+            pf_parts[0].first = loan_plan(xcache.slots(), chunk);
+            pf_parts[0].first_now = pf_parts[0].first;
+            o.prefill_chunk = chunk;
+        }
+        for (size_t i = 1; i < pf_parts.size(); ++i) {
+            if (pf_parts[i].first >= 0) {
+                pf_parts[i].first = (int32_t) std::max<int64_t>(0, pf_parts[i].cache->slots() - part_slots(pf_parts[i], o.prefill_chunk));
+                pf_parts[i].first_now = pf_parts[i].first;
+            }
+        }
+        lend_first = pf_parts[0].first;
+        borrow = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
+        borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
+    }
+    err.clear();
+    for (;;) {
+        const int r = init_prompt_paths();
+        if (r == 0) break;
+        int64_t next = 0;
+        for (const int64_t c : kStepChunks)
+            if (c < o.prefill_chunk) { next = c; break; }
+        if (r == 2 && next > 0) {
+            for (auto& stp : stages) {
+                const basalt::core::OnDevice on(stp->dev);
+                stp->sp.reset();
+                (void) cudaGetLastError();
+            }
+            sp.reset();
+            (void) cudaGetLastError();
+            o.prefill_chunk = next;
+            if (any_loan && !pf_parts.empty()) {
+                for (PfPart& p : pf_parts)
+                    if (p.first >= 0) {
+                        p.first = (int32_t) std::max<int64_t>(0, p.cache->slots() - part_slots(p, next));
+                        p.first_now = p.first;
+                    }
+                lend_first = pf_parts[0].first;
+                borrow = lend_first >= 0 ? xcache.device_slot(lend_first) : nullptr;
+                borrow_bytes = lend_first >= 0 ? part_bytes(pf_parts[0], lend_first) : 0;
+            }
+            err.clear();
+            continue;
+        }
+        e = err.empty() ? "prompt_path_reinit_failed" : err;
+        err.clear();
+        return false;
+    }
+    if (peer.valid() && o.peer_exclusive) sp.set_ring_peer(&peer);
+    if (peer.valid()) {
+        std::string pe;
+        if (!sp.set_peer(&peer, pe)) basalt::log::warn("basalt serve", "EXPERT: %s", pe.c_str());
+        split_peer_rows = sp.peer_routed_rows_max();
+    }
+    if (df_on) {
+        sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+    }
+    if (split_ready && split_hand_rows > 0) {
+        std::string he;
+        if (!sp.reserve_hand_off(split_hand_rows, he)) basalt::log::warn("basalt serve", "EXPERT: prompt split hand-off off (%s)", he.c_str());
+    }
+
+    // 2) Re-initialize Verifier(s) sized strictly for target_k.
+    vh.slot_off = xcache.slot_offsets();
+    vh.n_slots = xcache.slots();
+    if (n_stages > 1) {
+        for (int st = 1; st < n_stages; ++st) {
+            bool ok_s = false;
+            if (split_same) {
+                ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), e);
+            } else {
+                GpuStage& gs = *stages[(size_t) st - 1];
+                const basalt::core::OnDevice on(gs.dev);
+                basalt::core::VerifyHits vs;
+                vs.d_res = gs.d_res;
+                vs.h_res = host_res.empty() ? nullptr : host_res.data();
+                vs.cache_base = gs.cache.device_slot(0);
+                vs.blob = thits.blob;
+                vs.slot_off = gs.cache.slot_offsets();
+                vs.n_slots = gs.cache.slots();
+                if (!fixed_experts(vs, gs.dev)) { e = "fixed_experts_stage_failed"; return false; }
+                ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, basalt::models::qwen4exp::window_rows(o), e);
+                if (ok_s && pipe_on && st == 1) {
+                    ok_s = gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, basalt::models::qwen4exp::window_rows(o), e);
+                }
+            }
+            if (!ok_s) return false;
+        }
+    }
+    if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), e)) {
+        return false;
+    }
+    if (df_on) ver.set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
+    if (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), e)) {
+        return false;
+    }
+    if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, basalt::models::qwen4exp::window_rows(o), e)) {
+        return false;
+    }
+    if (o.batch > 0 && !turns) {
+        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+            std::vector<basalt::core::SessionState*> ptrs;
+            for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
+            basalt::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
+            const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+            if (!vk.init_slots(ptrs, e)) return false;
+        }
+    }
+    drive.d.plan = ver.plan_sink();
+    for (int st = 0; st < n_stages && n_stages > 1; ++st) {
+        split_drive.plan[st] = stage_ver(st).plan_sink();
+        if (pipe_on) split_drive_b.plan[st] = stage_verb(st).plan_sink();
+    }
+
+    // 3) Re-capture solo & batch CUDA graphs for the new active_k.
+    if (o.serve && stages.empty() && !ver.warm_graphs(e)) return false;
+    warm_solo_graphs();
+    warm_batch_graphs();
+    if (!cards_idle("EXPERT rebuild", e)) return false;
+    return true;
+}
+
+bool QfnEngine::expert_command(const basalt::model::ExpertChange& c, std::string& reply, std::string& e) {
+    using ExpertNorm = basalt::core::ModelGeometry::ExpertNorm;
+    const auto t0 = Clock::now();
+    if (asleep_) {
+        e = "asleep";
+        return false;
+    }
+    if (expert_fatal_) {
+        e = "expert_switch_failed_state";
+        return false;
+    }
+    if (!reading_.empty()) {
+        e = "busy";
+        return false;
+    }
+    for (const PfPart& p : pf_parts) {
+        if (!p.lent.empty()) {
+            e = "busy";
+            return false;
+        }
+    }
+    const int64_t new_k = c.expert_count;
+    if (!basalt::core::expert_count_allowed(new_k) || new_k > g.n_expert) {
+        e = "unsupported_expert_count";
+        return false;
+    }
+    ExpertNorm req_norm = ExpertNorm::None;
+    if (c.expert_norm.empty()) {
+        req_norm = (new_k == g.trained_expert_used()) ? ExpertNorm::None : ExpertNorm::TokenAlpha;
+    } else if (c.expert_norm == "none") {
+        req_norm = ExpertNorm::None;
+    } else if (c.expert_norm == "token_alpha") {
+        req_norm = ExpertNorm::TokenAlpha;
+    } else {
+        e = "unsupported_expert_norm";
+        return false;
+    }
+    const ExpertNorm new_eff_norm = (new_k == g.trained_expert_used()) ? ExpertNorm::None : req_norm;
+    const int64_t old_k = g.active_expert_used();
+    const ExpertNorm old_eff_norm = g.use_token_alpha() ? ExpertNorm::TokenAlpha : ExpertNorm::None;
+
+    auto format_reply = [&](const char* status, int cache_cleared) -> std::string {
+        size_t free_b = 0, total_b = 0;
+        basalt::core::gpu_mem_info(&free_b, &total_b);
+        const int64_t slots_all = gpu_slots();
+        int64_t mib_all = (int64_t) (xcache.bytes() >> 20);
+        for (const auto& st : stages) mib_all += (int64_t) (st->cache.bytes() >> 20);
+        const double elapsed_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+        const char* norm_str = g.expert_norm == ExpertNorm::TokenAlpha ? "token_alpha" : "none";
+        char buf[512];
+        std::snprintf(buf, sizeof buf,
+                      "EXPERT status=%s expert_count=%lld trained_expert_count=%lld expert_norm=%s "
+                      "cache_cleared=%d expert_slots=%lld expert_cache_mib=%lld vram_free_mib=%lld "
+                      "verify_buf_mib=%.1f elapsed_ms=%.1f\n",
+                      status, (long long) g.active_expert_used(), (long long) g.trained_expert_used(),
+                      norm_str, cache_cleared, (long long) slots_all, (long long) mib_all,
+                      (long long) (free_b >> 20), (double) ver.arena_bytes() / 1048576.0, elapsed_ms);
+        return std::string(buf);
+    };
+
+    if (new_k == old_k && new_eff_norm == old_eff_norm) {
+        g.expert_norm = new_eff_norm;
+        reply = format_reply("noop", 0);
+        return true;
+    }
+
+    // Drain any in-flight GPU / adaptive / commit work before invalidating states and freeing workspaces.
+    ba_join();
+    basalt::prefill::Gemm::drain_ple_warms();
+    solo_leave(e);
+    if (!commit_settle(e) || !ver.wait_commit(e)) return false;
+    if (!apply_pending(true) || !xq_drain()) {
+        e = "adaptive_swap_failed";
+        return false;
+    }
+    if (!cards_idle("EXPERT", e)) return false;
+    src.drain_advise();
+
+    // Explicitly invalidate all device KV / GDN / PLE / drafter states (never reuse across different k/norm).
+    const int nslots = std::max(o.batch, 1);
+    for (int b = 0; b < nslots; ++b) {
+        if (kv_floor > 0) {
+            std::string ke;
+            (void) kv_release(slot_state(b), kv_floor, ke, false, false);
+        }
+        if (!zero_slot(b, e)) return false;
+    }
+    if (kv_floor > 0) {
+        std::string ke;
+        (void) cache_regrow(ke);
+    }
+    if (df_on) dflash2.reset_state();
+    solo_cum_ = basalt::core::DraftCumAdapt(draft_table());
+    solo_n_ = 0;
+    solo_kept_ = 1;
+    solo_dpos_ = -1;
+    solo_early_ = false;
+    bias_bound_ = -1;
+
+    // Free old k-dependent workspaces & graphs FIRST to prevent VRAM fragmentation.
+    teardown_k_workspaces();
+
+    std::string rebuild_err;
+    if (!rebuild_k_workspaces(new_k, new_eff_norm, rebuild_err)) {
+        basalt::log::warn("basalt serve", "EXPERT switch %lld -> %lld failed (%s); attempting rollback",
+                          (long long) old_k, (long long) new_k, rebuild_err.c_str());
+        teardown_k_workspaces();
+        (void) cudaGetLastError();
+        std::string rb_err;
+        if (!rebuild_k_workspaces(old_k, old_eff_norm, rb_err)) {
+            expert_fatal_ = true;
+            e = rebuild_err + " (rollback_failed: " + rb_err + ")";
+            return false;
+        }
+        e = rebuild_err + " (rolled_back)";
+        return false;
+    }
+
+    kv_ceiling_note();
+    reply = format_reply("ok", 1);
+    basalt::log::info("basalt serve", "EXPERT switched %lld (%s) -> %lld (%s) in %.1f ms (slots=%lld, verify_buf=%.1f MiB)",
+                      (long long) old_k, old_eff_norm == ExpertNorm::TokenAlpha ? "token_alpha" : "none",
+                      (long long) g.active_expert_used(),
+                      g.expert_norm == ExpertNorm::TokenAlpha ? "token_alpha" : "none",
+                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                      (long long) gpu_slots(), (double) ver.arena_bytes() / 1048576.0);
+    return true;
 }
 
 QfnEngine::~QfnEngine() {
@@ -204,10 +498,11 @@ std::string QfnEngine::info_words() {
     const int64_t slots_all = gpu_slots();
     int64_t mib_all = mib_primary;
     for (const auto& st : stages) mib_all += (int64_t) (st->cache.bytes() >> 20);
-    char line[1200];
+    char line[1300];
     std::snprintf(line, sizeof line,
                   "kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
-                  "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
+                  "expert_slots_primary=%lld expert_cache_primary_mib=%lld "
+                  "expert_count=%lld trained_expert_count=%lld expert_norm=%s expert_switch=1 spec=%d "
                   "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                   "conversation_cache_mib=%lld conversation_cache_slots=%d "
                   "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d "
@@ -217,6 +512,8 @@ std::string QfnEngine::info_words() {
                                    ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
                   (long long) slots_all, (long long) mib_all,
                   (long long) slots_primary, (long long) mib_primary,
+                  (long long) g.active_expert_used(), (long long) g.trained_expert_used(),
+                  g.expert_norm == basalt::core::ModelGeometry::ExpertNorm::TokenAlpha ? "token_alpha" : "none",
                   o.spec, o.mtp_max_t,
                   o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
                   (long long) ((o.mmap_experts ? src.resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),

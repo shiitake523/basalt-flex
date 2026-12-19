@@ -2,8 +2,7 @@
 #include <cstdint>
 
 namespace basalt::kernels {
-// Pinned CUDA weighted-reduction contract for one token, k in [1, 15].
-// The backend fuses k=2..15; k=1 is its ordinary multiply/contiguous/add path.
+// Pinned CUDA weighted-reduction contract for one token, k in [1, 16].
 // parts: k contiguous F32 rows of n_embd; weights: k F32 values. The first
 // product rounds to F32, following products accumulate with FMA in expert order,
 // and optional shared is added once afterward. Shared is not router weighted.

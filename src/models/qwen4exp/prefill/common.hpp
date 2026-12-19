@@ -28,7 +28,7 @@ inline void sync_dims(const core::ModelGeometry& g) {
     g_dims = Dims(basalt::models::qwen4exp::active_shape());
     g_dims.FF = g.n_ff;               // the experts' width (a dense model's gated MLP is read from SFF)
     g_dims.SFF = g.ffn_width();
-    g_dims.K = g.n_expert_used;       // experts the router picks per token (0: a dense model)
+    g_dims.K = g.active_expert_used();   // runtime experts the router picks per token (0: a dense model)
     g_dims.NE = g.n_expert;
 }
 inline const int64_t &N = g_dims.N, &D = g_dims.D, &C = g_dims.C, &ZV = g_dims.ZV, &HV = g_dims.HV, &FF = g_dims.FF,

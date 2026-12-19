@@ -123,6 +123,12 @@ public:
         e = "RAM: this model cannot resize its RAM expert tier";
         return false;
     }
+    /// `EXPERT <k> [none|token_alpha]` between requests: one `EXPERT status=...` reply line.
+    virtual bool expert_command(const std::string& cmd, std::string& e, std::string* reply = nullptr) {
+        (void) cmd; (void) reply;
+        e = "EXPERT: this model cannot switch active expert count";
+        return false;
+    }
     virtual void sleep_command(bool down, std::string& e) = 0;
     virtual void between_requests(const std::string& line) = 0;
     virtual Flow run_request() = 0;

@@ -61,8 +61,8 @@ from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, engine_key as logpro
 from serve.engine import lifeline, suspend
 from serve.engine.console import LINES as CONSOLE_LINES, ConsoleLines
 from serve.engine.flags import flag_value
-from serve.engine.errors import (EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, StaleEngine,
-                                 WakeBlocked, split_err)
+from serve.engine.errors import (EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, ModelBusy,
+                                 StaleEngine, WakeBlocked, split_err)
 from serve.engine.slots import AdmissionQueue
 from serve.prompt import REPLY_KEY, PromptText, room_error
 from serve.util import vram
@@ -138,7 +138,7 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "RAM ", "TRACE ", "ENC ", "VIDEO ") + CONSOLE_LINES
+                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "RAM ", "EXPERT ", "TRACE ", "ENC ", "VIDEO ") + CONSOLE_LINES
 
 
 def log_unparsed(line: str, log) -> None:
@@ -859,6 +859,48 @@ class ProcessEngine:
             if time.monotonic() > deadline:
                 self._retire("the RAM command timed out")
                 raise EngineDied("the engine did not answer the RAM command")
+
+    def expert(self, expert_count: int, expert_norm: str | None = None, timeout: float = 120.0) -> dict:
+        """EXPERT <k> [none|token_alpha] between requests: switch active routed expert count and norm
+        without reloading model weights or GPU/RAM expert caches. Caller holds the service FIFO and ctl lock."""
+        if not self.alive():
+            raise EngineDied("the engine is not running")
+        command = f"EXPERT {int(expert_count)}"
+        if expert_norm:
+            command += f" {expert_norm}"
+        try:
+            self._send(command)
+        except EngineDied:
+            self._retire("the EXPERT command failed")
+            raise
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                line = self.lines.get(timeout=max(0.1, deadline - time.monotonic()))
+            except queue.Empty:
+                self._retire("the EXPERT command timed out")
+                raise EngineDied("the engine did not answer the EXPERT command") from None
+            if line is None:
+                raise EngineDied("the engine ended")
+            line = line.strip()
+            if line.startswith("ERR"):
+                raise ValueError(line[4:].strip() or "the engine refused the EXPERT command")
+            if line.startswith("EXPERT "):
+                out = self.parse_ram_line(line)
+                status = out.get("status")
+                if status not in ("ok", "noop"):
+                    err = str(out.get("error") or "the engine refused the EXPERT command").replace("_", " ")
+                    if err.strip().lower() == "busy":
+                        raise ModelBusy("the engine is busy")
+                    raise ValueError(err)
+                for key in ("expert_count", "trained_expert_count", "expert_norm",
+                            "expert_slots", "expert_cache_mib", "vram_free_mib"):
+                    if key in out:
+                        self.info[key] = out[key]
+                return out
+            if time.monotonic() > deadline:
+                self._retire("the EXPERT command timed out")
+                raise EngineDied("the engine did not answer the EXPERT command")
 
     def can_sleep(self) -> bool:
         return suspend.available()

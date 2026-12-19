@@ -485,6 +485,11 @@ private:
     /// above the tier is refused before anything waits (RAM_MID never grows).
     bool ram_command(int64_t budget_mib, std::string& reply, std::string& e, int64_t step_mib = 0,
                      bool shrink_only = false, int64_t reclaim_cache_mib = 0);
+    bool expert_command(const basalt::model::ExpertChange& c, std::string& reply, std::string& e);
+    void teardown_k_workspaces();
+    bool rebuild_k_workspaces(int64_t target_k, basalt::core::ModelGeometry::ExpertNorm target_norm, std::string& e);
+    bool asleep_ = false;
+    bool expert_fatal_ = false;
     std::string ram_words();
     bool expert_on_gpu(int32_t l, int32_t ex) const;
     int64_t cache_floor_slots();

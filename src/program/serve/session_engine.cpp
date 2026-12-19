@@ -299,6 +299,78 @@ public:
         else std::fputs(line.c_str(), stdout);
         return true;
     }
+    // EXPERT <k> [none|token_alpha]: idle-only switch of active_k / expert_norm.
+    bool expert_command(const std::string& cmd, std::string& e, std::string* reply) override {
+        basalt::model::ExpertChange ec;
+        std::istringstream in(cmd.substr(6));
+        std::string w1, w2, extra;
+        if (!(in >> w1)) {
+            e = "expected: EXPERT <4|6|8|12|16> [none|token_alpha]";
+            return false;
+        }
+        if (w1.empty() || w1.size() > 6 || w1.find_first_not_of("0123456789") != std::string::npos) {
+            e = "invalid_expert_count";
+            return false;
+        }
+        ec.expert_count = std::strtoll(w1.c_str(), nullptr, 10);
+        if (in >> w2) {
+            if (w2 != "none" && w2 != "token_alpha") {
+                e = "invalid_expert_norm";
+                return false;
+            }
+            ec.expert_norm = w2;
+        }
+        if (in >> extra) {
+            e = "expected: EXPERT <4|6|8|12|16> [none|token_alpha]";
+            return false;
+        }
+        std::string out_line;
+        if (const basalt::model::Result r = session().set_expert_config(ec, out_line); !r.ok()) {
+            e = r.message;
+            return false;
+        }
+        // Invalidate all host-side conversation / prefix / checkpoint / draft caches whenever the engine switched
+        // (status=ok or cache_cleared=1); keep them intact on status=noop.
+        if (out_line.find("status=noop") == std::string::npos) {
+            ckd_finish();
+            live.clear();
+            live_imgs.clear();
+            live_ok = false;
+            checks.clear();
+            if (solo_out != nullptr) {
+                solo_out->live.clear();
+                solo_out->live_imgs.clear();
+                solo_out->live_ok = false;
+                solo_out->checks.clear();
+            }
+            for (BSlot& sl : bs) {
+                sl.cached = false;
+                sl.ids.clear();
+                sl.imgs.clear();
+                sl.checks.clear();
+                sl.partial = false;
+                sl.partial_from0 = false;
+                sl.partial_chunk = 0;
+                sl.partial_prompt.clear();
+                sl.partial_imgs.clear();
+                sl.n_dr = 0;
+                sl.swapped = false;
+                sl.swap.clear();
+                sl.swap_state.clear();
+                if (sl.sfx) sl.sfx->reset();
+            }
+            if (sfx) sfx->reset();
+            if (conversations) {
+                (void) conversations->take_reuse(&session());
+                while (conversations->size() > 0) (void) conversations->take(0);
+            }
+            if (disk.enabled()) disk.flush();
+        }
+        if (out_line.empty() || out_line.back() != '\n') out_line.push_back('\n');
+        if (reply != nullptr) *reply = out_line;
+        else std::fputs(out_line.c_str(), stdout);
+        return true;
+    }
     void sleep_command(bool down, std::string& e) override {
         std::string reply;
         int64_t slots = -1;

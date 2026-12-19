@@ -36,6 +36,10 @@ namespace basalt::core {
 using namespace verify_detail;
 
 Verifier::~Verifier() {
+    reset();
+}
+
+void Verifier::reset() {
     ple_async_stop();
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
@@ -55,11 +59,13 @@ Verifier::~Verifier() {
     for (cudaStream_t q : qs_)
         if (q) cudaStreamSynchronize(q);
     dm_free();
-    for (auto& e : exec_)
-        if (e) cudaGraphExecDestroy(e);
-    for (auto& e : exec_nr_)
-        if (e) cudaGraphExecDestroy(e);
-    if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+    for (auto& e : exec_) {
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    }
+    for (auto& e : exec_nr_) {
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    }
+    if (commit_exec_) { cudaGraphExecDestroy(commit_exec_); commit_exec_ = nullptr; }
     for (auto& kv : solo_sets_) {
         for (auto& e : kv.second.exec)
             if (e) cudaGraphExecDestroy(e);
@@ -67,55 +73,157 @@ Verifier::~Verifier() {
             if (e) cudaGraphExecDestroy(e);
         if (kv.second.commit) cudaGraphExecDestroy(kv.second.commit);
     }
+    solo_sets_.clear();
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
+    exec_bm_.clear();
     for (auto& kv : commit_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
-    if (arena_b_) cudaFree(arena_b_);
-    if (logit_bias_device_) cudaFree(logit_bias_device_);
-    if (row_bias_device_) cudaFree(row_bias_device_);
-    if (lp_buf_) cudaFree(lp_buf_);
-    if (h_commitb_) cudaFreeHost(h_commitb_);
-    if (h_segb_) cudaFreeHost(h_segb_);
-    if (h_segf_) cudaFreeHost(h_segf_);
-    if (h_qseg_) cudaFreeHost(h_qseg_);
-    if (cs_) cudaStreamDestroy(cs_);
-    if (cm_) cudaStreamDestroy(cm_);
-    if (ev_commit_go_) cudaEventDestroy(ev_commit_go_);
-    if (commit_ctl_) cudaFree(commit_ctl_);
-    if (lz_s_) cudaStreamDestroy(lz_s_);
-    if (lz_fork_) cudaEventDestroy(lz_fork_);
-    if (lz_join_) cudaEventDestroy(lz_join_);
-    if (df_taps_ev_) cudaEventDestroy(df_taps_ev_);
-    if (sh_cs_) cudaStreamDestroy(sh_cs_);
-    if (sh_hi_) cudaStreamDestroy(sh_hi_);
-    if (sh_hi2_) cudaStreamDestroy(sh_hi2_);
-    if (ev_sh2_) cudaEventDestroy(ev_sh2_);
-    if (ring_hi_) cudaStreamDestroy(ring_hi_);
-    if (ple_s_) cudaStreamDestroy(ple_s_);
-    if (ev_ple_fork_) cudaEventDestroy(ev_ple_fork_);
-    if (ev_ple_join_) cudaEventDestroy(ev_ple_join_);
-    for (cudaStream_t q : qs_)
-        if (q) cudaStreamDestroy(q);
-    for (cudaEvent_t e : qev_)
-        if (e) cudaEventDestroy(e);
-    if (ev_ring_) cudaEventDestroy(ev_ring_);
-    if (ev_ring_join_) cudaEventDestroy(ev_ring_join_);
-    if (commit_done_) cudaEventDestroy(commit_done_);
-    if (ev_fork_) cudaEventDestroy(ev_fork_);
-    if (ev_rg_) cudaEventDestroy(ev_rg_);
-    if (ev_join_) cudaEventDestroy(ev_join_);
-    if (ev_opt_) cudaEventDestroy(ev_opt_);
-    if (fence_ev_) cudaEventDestroy(fence_ev_);
-    if (prof_) cudaFree(prof_);
-    if (link_st_) cudaFree(link_st_);
-    if (skip_) cudaFree(skip_);
-    if (slot_off_d_) cudaFree(slot_off_d_);
-    if (arena_) cudaFree(arena_);
-    void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
-                     h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
-    for (void* h : hosts)
-        if (h) cudaFreeHost(h);
+    commit_bm_.clear();
+    bm_used_.clear();
+    if (arena_b_) { cudaFree(arena_b_); arena_b_ = nullptr; }
+    if (logit_bias_device_) { cudaFree(logit_bias_device_); logit_bias_device_ = nullptr; }
+    if (row_bias_device_) { cudaFree(row_bias_device_); row_bias_device_ = nullptr; }
+    if (lp_buf_) { cudaFree(lp_buf_); lp_buf_ = nullptr; }
+    lp_cap_ = 0;
+    logit_bias_host_.clear();
+    if (h_commitb_) { cudaFreeHost(h_commitb_); h_commitb_ = nullptr; m_commitb_ = nullptr; }
+    if (h_segb_) { cudaFreeHost(h_segb_); h_segb_ = nullptr; m_segb_ = nullptr; }
+    if (h_segf_) { cudaFreeHost(h_segf_); h_segf_ = nullptr; m_segf_ = nullptr; }
+    if (h_qseg_) { cudaFreeHost(h_qseg_); h_qseg_ = nullptr; m_qseg_ = nullptr; }
+    if (cs_) { cudaStreamDestroy(cs_); cs_ = nullptr; }
+    if (cm_) { cudaStreamDestroy(cm_); cm_ = nullptr; }
+    if (ev_commit_go_) { cudaEventDestroy(ev_commit_go_); ev_commit_go_ = nullptr; }
+    if (commit_ctl_) { cudaFree(commit_ctl_); commit_ctl_ = nullptr; }
+    if (lz_s_) { cudaStreamDestroy(lz_s_); lz_s_ = nullptr; }
+    if (lz_fork_) { cudaEventDestroy(lz_fork_); lz_fork_ = nullptr; }
+    if (lz_join_) { cudaEventDestroy(lz_join_); lz_join_ = nullptr; }
+    if (df_taps_ev_) { cudaEventDestroy(df_taps_ev_); df_taps_ev_ = nullptr; }
+    if (sh_cs_) { cudaStreamDestroy(sh_cs_); sh_cs_ = nullptr; }
+    if (sh_hi_) { cudaStreamDestroy(sh_hi_); sh_hi_ = nullptr; }
+    if (sh_hi2_) { cudaStreamDestroy(sh_hi2_); sh_hi2_ = nullptr; }
+    if (ev_sh2_) { cudaEventDestroy(ev_sh2_); ev_sh2_ = nullptr; }
+    if (ring_hi_) { cudaStreamDestroy(ring_hi_); ring_hi_ = nullptr; }
+    if (ple_s_) { cudaStreamDestroy(ple_s_); ple_s_ = nullptr; }
+    if (ev_ple_fork_) { cudaEventDestroy(ev_ple_fork_); ev_ple_fork_ = nullptr; }
+    if (ev_ple_join_) { cudaEventDestroy(ev_ple_join_); ev_ple_join_ = nullptr; }
+    for (cudaStream_t& q : qs_) {
+        if (q) { cudaStreamDestroy(q); q = nullptr; }
+    }
+    for (cudaEvent_t& e : qev_) {
+        if (e) { cudaEventDestroy(e); e = nullptr; }
+    }
+    if (ev_ring_) { cudaEventDestroy(ev_ring_); ev_ring_ = nullptr; }
+    if (ev_ring_join_) { cudaEventDestroy(ev_ring_join_); ev_ring_join_ = nullptr; }
+    if (commit_done_) { cudaEventDestroy(commit_done_); commit_done_ = nullptr; }
+    if (ev_fork_) { cudaEventDestroy(ev_fork_); ev_fork_ = nullptr; }
+    if (ev_rg_) { cudaEventDestroy(ev_rg_); ev_rg_ = nullptr; }
+    if (ev_join_) { cudaEventDestroy(ev_join_); ev_join_ = nullptr; }
+    if (ev_opt_) { cudaEventDestroy(ev_opt_); ev_opt_ = nullptr; }
+    if (fence_ev_) { cudaEventDestroy(fence_ev_); fence_ev_ = nullptr; }
+    if (prof_) { cudaFree(prof_); prof_ = nullptr; }
+    if (link_st_) { cudaFree(link_st_); link_st_ = nullptr; }
+    if (skip_) { cudaFree(skip_); skip_ = nullptr; }
+    if (slot_off_d_) { cudaFree(slot_off_d_); slot_off_d_ = nullptr; }
+    if (arena_) { cudaFree(arena_); arena_ = nullptr; }
+    arena_bytes_ = 0;
+    auto free_host_pair = [](auto*& h, auto*& m) {
+        if (h) { cudaFreeHost(h); h = nullptr; }
+        m = nullptr;
+    };
+    free_host_pair(h_tok_, m_tok_);
+    free_host_pair(h_step_, m_step_);
+    free_host_pair(h_pos_, m_pos_);
+    free_host_pair(h_commit_, m_commit_);
+    free_host_pair(h_ple_, m_ple_);
+    free_host_pair(h_out_, m_out_);
+    free_host_pair(h_x_, m_x_);
+    free_host_pair(h_ids_, m_ids_);
+    free_host_pair(h_seq_, m_seq_);
+    free_host_pair(h_flag_, m_flag_);
+    free_host_pair(h_ymiss_, m_ymiss_);
+    free_host_pair(h_pend_, m_pend_);
+    free_host_pair(h_flagA_, m_flagA_);
+    free_host_pair(h_plan_, m_plan_);
+    free_host_pair(h_flagB_, m_flagB_);
+    free_host_pair(h_q_, m_q_);
+    free_host_pair(h_qp_, m_qp_);
+    free_host_pair(h_top_, m_top_);
+    free_host_pair(h_head_from_, m_head_from_);
+    free_host_pair(h_plan_err_, m_plan_err_);
+    free_host_pair(h_pprev_, m_pprev_);
+    sink_ = GpuPlanSink{};
+    plan_i32_ = 0;
+    slots_.clear();
+    d_qslots_.clear();
+    slot_sp_.clear();
+    slot_rope_off_.clear();
+    commit_next_keep_.clear();
+    ple_defer_keys_.clear();
+    ple_defer_n_ = 0;
+    prof_h_.clear();
+    in_place_[0].clear();
+    in_place_[1].clear();
+    in_place_run_ = -1;
+    std::memset(stale_, 0, sizeof stale_);
+    std::memset(stale_nr_, 0, sizeof stale_nr_);
+    stale_commit_ = false;
+    bind_tick_ = 0;
+    bm_tick_ = 0;
+    dm_rows_ = 0;
+    max_t_ = 0;
+    last_t_ = 0;
+    last_pos0_ = 0;
+    last_nseg_ = 0;
+    last_batch_ = false;
+    batch_rec_ = false;
+    batch_dm_ = false;
+    batch_stream_ = false;
+    segf_cap_ = 0;
+    commitb_ = nullptr;
+    tail_snap_b_ = nullptr;
+    segb_ = nullptr;
+    segf_ = nullptr;
+    d_qrows_ = nullptr;
+    d_qsegs_ = nullptr;
+    d_ple_slots_ = nullptr;
+    ple_work_ = nullptr;
+    staged_ = false;
+    top_valid_ = false;
+    commit_pending_ = false;
+    commit_deferred_ = 0;
+    go_recorded_ = false;
+    early_ = false;
+    commit_epoch_ = 0;
+    lz_pending_ = false;
+    head_keep_set_ = 0;
+    head_screened_ = false;
+    head_from_ = 0;
+    solo_rope_off_ = 0;
+    ple_side_ = false;
+    ple_dev_ = nullptr;
+    ple_dev_tried_ = false;
+    landed_glue_ = true;
+    all_resident_ = false;
+    ar_off_ = false;
+    ar_forced_ = false;
+    device_plan_ = false;
+    released_.store(false);
+    vhead_scratch_ = nullptr;
+    head_from_d_ = nullptr;
+    head_keep_d_ = nullptr;
+    ple_bg_.stop = false;
+    ple_bg_.has = false;
+    ple_bg_.active = false;
+    ple_bg_.ok = true;
+    ple_bg_.done.store(true);
+    ple_bg_.err.clear();
+    wt_ = nullptr;
+    g_ = nullptr;
+    ss_ = nullptr;
+    home_ss_ = nullptr;
+    head_ = nullptr;
+    device_ = -1;
 }
 
 bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
@@ -159,7 +267,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: " + why + " (the verify window reproduces the default native decode path)";
         return false;
     }
-    if (!basalt::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != g.n_expert_used || g.ssm_state_size != 128 ||
+    if (!basalt::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != g.active_expert_used() || g.ssm_state_size != 128 ||
         g.ssm_d_conv != 4) {
         err = "verify: geometry differs from the artifact's";
         return false;
@@ -293,6 +401,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the device arena (" + std::to_string(count.used >> 20) + " MiB) does not fit";
         return false;
     }
+    arena_bytes_ = count.used;
     cudaMemset(arena_, 0, count.used);
     {   // two stamps a layer around the staged copies of a batch window (read between windows to measure the link under load)
         const size_t nst = (size_t) g.n_layers * 2;

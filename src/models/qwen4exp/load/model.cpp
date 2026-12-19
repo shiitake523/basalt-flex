@@ -35,7 +35,42 @@ int model(Context& context) {
                 select_shape(g);
                 g.native_dense = o.native_dense;
                 g.hc_bf16 = o.hc_bf16;
-                K = g.n_expert_used;
+                if (o.expert_norm != "none" && o.expert_norm != "token_alpha") {
+                    basalt::log::error("basalt generate", "--expert-norm must be none or token_alpha, got '%s'",
+                                       o.expert_norm.c_str());
+                    return 2;
+                }
+                if (g.dense()) {
+                    if (o.expert_count != 0 || o.expert_norm != "none") {
+                        basalt::log::error("basalt generate", "%s is a dense model: --expert-count / --expert-norm cannot be set",
+                                           o.model.c_str());
+                        return 2;
+                    }
+                    K = 0;
+                } else {
+                    if (o.expert_count != 0) {
+                        if (!basalt::core::expert_count_allowed(o.expert_count)) {
+                            basalt::log::error("basalt generate", "--expert-count %d is not allowed (must be 4, 6, 8, 12 or 16)",
+                                               o.expert_count);
+                            return 2;
+                        }
+                        if (o.expert_count > g.n_expert) {
+                            basalt::log::error("basalt generate", "--expert-count %d exceeds model expert_count %lld",
+                                               o.expert_count, (long long) g.n_expert);
+                            return 2;
+                        }
+                        g.active_k = o.expert_count;
+                    } else {
+                        g.active_k = g.n_expert_used;
+                    }
+                    g.expert_norm = (o.expert_norm == "token_alpha")
+                                        ? basalt::core::ModelGeometry::ExpertNorm::TokenAlpha
+                                        : basalt::core::ModelGeometry::ExpertNorm::None;
+                    K = g.active_expert_used();
+                    basalt::log::info("basalt generate", "MoE routing: active_k=%lld trained_k=%lld expert_norm=%s%s",
+                                      (long long) K, (long long) g.trained_expert_used(), o.expert_norm.c_str(),
+                                      g.use_token_alpha() ? " (token_alpha active)" : "");
+                }
                 keys = basalt::model::rope_keys(model_gguf, "qwen4exp");
             } catch (const std::exception& e) {
                 basalt::log::error("basalt generate", "reading the model's expert shape from %s: %s",

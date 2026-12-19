@@ -142,6 +142,10 @@ struct Options : CommonOptions {
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
     int64_t prompt_cache_every = 16384;
+    /// Runtime routed expert count override (`--expert-count 4|6|8|12|16`; 0 = model trained default).
+    int expert_count = 0;
+    /// Watch Your Norms routed-weight correction (`--expert-norm none|token_alpha`; default `none`).
+    std::string expert_norm = "none";
 };
 
 /// The verifier's window rows (Options::window_rows once decided).

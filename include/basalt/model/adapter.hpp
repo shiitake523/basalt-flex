@@ -179,6 +179,12 @@ struct RamChange {
     int64_t reclaim_cache_mib = 0;  ///< idle only, separate from the resident tier budget
 };
 
+/// An idle change of active routed expert count and norm (set_expert_config, P8-2 Step 2).
+struct ExpertChange {
+    int64_t expert_count = 0;       ///< active_k in {4, 6, 8, 12, 16}
+    std::string expert_norm;        ///< "" (default: none if k==trained_k else token_alpha), "none", or "token_alpha"
+};
+
 /// A change of the VRAM reserve (set_vram_change, P7-N2-3D): `reserve_mib` (< 0: the start's) and, for the experts a
 /// shrink gives up that have no RAM copy, where they go (basalt/core/vram_evict.hpp) with `margin_mib` kept free
 /// (< 0: the engine's default for the mode).
@@ -366,6 +372,12 @@ public:
     virtual Result set_ram_budget(const RamChange& c, std::string& reply) {
         (void) c; (void) reply;
         return {Status::NotImplemented, "this model cannot resize its RAM expert tier"};
+    }
+    /// Idle-only switch of active routed expert count (`active_k`) and norm (`none`/`token_alpha`) while keeping
+    /// model weights and GPU/RAM expert caches resident. `reply` receives the `EXPERT status=...` reply line.
+    virtual Result set_expert_config(const ExpertChange& c, std::string& reply) {
+        (void) c; (void) reply;
+        return {Status::NotImplemented, "this model cannot switch active expert count"};
     }
     /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its size, which
     /// a checkpoint's host buffer takes, and the device regions it lives in (packed in this order into the checkpoint's

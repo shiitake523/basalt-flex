@@ -80,6 +80,8 @@ public:
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
     void note_prompt(const int32_t* ids, int64_t n);
+    /// Clears captured draft graphs and zeroes all allocated draft KV rings (idle state invalidation).
+    void reset_state();
     bool on() const { return w_ != nullptr; }
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }

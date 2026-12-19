@@ -235,7 +235,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             }
             if (par_ && dec_draft_hcf()) {   // the read with its write folded in, and the router when it is native
                 HcFusedArgs h = hcf_args(fa.data(), T, xn_, (int) g_->n_embd);
-                if (g.n_expert == 512 && K == 10) {
+                if (g.n_expert == 512 && K == 10 && !g.use_token_alpha()) {
                     h.w_router = bf16("mlp.gate.weight"); h.logits = logits_; h.ids = ids_; h.weights = w_;
                     routed = true;
                 }
@@ -252,12 +252,13 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         // par_: the shared expert on the second stream, beside the router and the routed experts
         const bool sh_par = par_;
         if (sh_par) fork(cs);
+        const int mtp_norm_k = g.use_token_alpha() ? (int) g.n_expert_used : 0;
         for (int t = 0; t < T && !routed; ++t) {
             bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert, cs);
-            if (native_router_supported(g.n_expert, K) && g.norm_topk)
-                native_router(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, (int) g.n_expert, (int) K, cs);
+            if (native_router_supported(g.n_expert, K, mtp_norm_k) && g.norm_topk)
+                native_router(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, (int) g.n_expert, (int) K, cs, mtp_norm_k);
             else   // the generic top-k kernel for any other expert and pick count, or unrenormalised weights
-                router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs, g.norm_topk);
+                router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs, g.norm_topk, mtp_norm_k);
         }
         moe_group_resident(ids_, (int) (T * K), (int) K, experts_, (int64_t) basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff), grp_ptr_,
                            grp_start_, grp_counts_, hit_dst_, hit_slot_, cs);

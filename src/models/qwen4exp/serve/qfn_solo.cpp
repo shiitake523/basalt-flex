@@ -82,6 +82,7 @@ void QfnEngine::solo_leave(std::string& e) {
 }
 
 Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
+    if (expert_fatal_) return {Status::Error, "qwen4exp: engine is in failed state after expert switch rollback failure"};
     constexpr int MR = basalt::kernels::kVerifySegMaxT;
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};

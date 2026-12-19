@@ -24,6 +24,27 @@ constexpr float kRoutePriorBare = 0.5f;  // --route-prior alone: on the log prob
 bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& code) {
     if (model::parse_rope_flag(a, args, o.rope)) {}
     else if (model::parse_route_flag(a, args, o.route, code)) {}
+    else if (a == "--expert-count") {
+        const char* raw = args.next("--expert-count");
+        char* end = nullptr;
+        const long long v = std::strtoll(raw, &end, 10);
+        if (raw[0] == '\0' || end == raw || *end != '\0' ||
+            (v != 4 && v != 6 && v != 8 && v != 12 && v != 16)) {
+            basalt::log::error("basalt", "--expert-count must be one of 4, 6, 8, 12, 16, got '%s'", raw);
+            code = 2;
+            return true;
+        }
+        o.expert_count = (int) v;
+    }
+    else if (a == "--expert-norm") {
+        const std::string m = args.next("--expert-norm");
+        if (m != "none" && m != "token_alpha") {
+            basalt::log::error("basalt", "--expert-norm must be none or token_alpha, got '%s'", m.c_str());
+            code = 2;
+            return true;
+        }
+        o.expert_norm = m;
+    }
     else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(args.next("--prompt-cache-every")));
     else if (a == "--dump-residual") o.dump_residual = args.next("--dump-residual");
     else if (a == "--dump-mixed") o.dump_mixed = args.next("--dump-mixed");

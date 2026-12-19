@@ -248,6 +248,11 @@ if(BUILD_TESTING)
   target_include_directories(qwen4exp_staged_table_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(qwen4exp_staged_table_test PRIVATE model_qwen4exp warnings)
   basalt_cpu_test(NAME qwen4exp_staged_table_test COMMAND qwen4exp_staged_table_test)
+  # P8-2 expert count switching & token_alpha contracts (host only)
+  add_executable(qwen4exp_expert_k_test tests/models/qwen4exp/expert_k_test.cpp)
+  target_include_directories(qwen4exp_expert_k_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(qwen4exp_expert_k_test PRIVATE model_qwen4exp warnings)
+  basalt_cpu_test(NAME qwen4exp_expert_k_test COMMAND qwen4exp_expert_k_test)
 endif()
 endif()
 
@@ -1738,6 +1743,11 @@ add_executable(router_top10_parity tests/models/qwen4exp/kernels/router_top10_pa
 target_include_directories(router_top10_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(router_top10_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME router_top10_parity COMMAND router_top10_parity --selftest)
+
+add_executable(qwen4exp_expert_k_parity tests/models/qwen4exp/kernels/expert_k_parity.cpp)
+target_include_directories(qwen4exp_expert_k_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(qwen4exp_expert_k_parity PRIVATE model_qwen4exp_kernels model_qwen4exp_prefill ${_gpu_runtime_target})
+basalt_gpu_test(NAME qwen4exp_expert_k_parity COMMAND qwen4exp_expert_k_parity)
 
 add_executable(s_gemv_parity tests/models/qwen4exp/kernels/s_gemv_parity.cpp)
 target_include_directories(s_gemv_parity PRIVATE ${_gpu_include_directories})

@@ -20,6 +20,10 @@ uint64_t QfnEngine::row_hash(int t) {
 // --adapt-every windows).  Its steps are taken once their copies are done; the copies out of the RAM tier (which may read the
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool QfnEngine::round_begin(int running, std::string& e) {
+    if (expert_fatal_) {
+        e = "qwen4exp: engine is in failed state after expert switch rollback failure";
+        return false;
+    }
     if (!keep_own_ && reading_.empty()) {   // the buffers a read kept for the admission that followed it
         release_kept_own();
     }

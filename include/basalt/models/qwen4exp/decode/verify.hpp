@@ -157,6 +157,12 @@ public:
     /// `max_t` <= kVerifyMaxT (a batch window's rows; a solo window and a segment hold at most kVerifySegMaxT).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
+    /// Releases all GPU/pinned workspaces, streams, events, captured graphs, and device-planned MoE resources
+    /// allocated by `init` / `init_slots` / `warm_*` so `init` may be called again (e.g. after switching `active_k`).
+    /// Configuration properties set before `init` (stage, peers, route flags, dflash2 taps, graph_room) are preserved.
+    void reset();
+    /// Device arena bytes allocated by the current `init` (0 when uninitialized).
+    uint64_t arena_bytes() const { return arena_bytes_; }
     /// The window capacity in rows given to init.  A batch planner must never build a window with more rows than this;
     /// kVerifyMaxT only bounds the graphs, not this verifier.
     int max_t() const { return max_t_; }
@@ -786,6 +792,7 @@ private:
 
     // device
     void* arena_ = nullptr;
+    uint64_t arena_bytes_ = 0;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;

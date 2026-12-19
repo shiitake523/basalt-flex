@@ -57,11 +57,20 @@ struct ModelGeometry {
     // MoE, on every layer
     int64_t n_expert = 512;   ///< 0: a dense model
     int64_t n_ff = 640;
-    int64_t n_expert_used = 10;   ///< experts the router picks per token (`expert_used_count`; a dense model keeps the default, unused)
+    int64_t n_expert_used = 10;   ///< trained routed experts per token (`expert_used_count`; a dense model keeps the default, unused)
+    enum class ExpertNorm : int { None = 0, TokenAlpha = 1 };
+    int64_t active_k = 0;         ///< runtime routed experts per token (0: use trained `n_expert_used`; allowed: 4, 6, 8, 12, 16)
+    ExpertNorm expert_norm = ExpertNorm::None;   ///< Watch Your Norms routed-weight correction (`none` / `token_alpha`)
     /// A dense model has no routed experts (`qwen4exp.expert_count` absent or 0): each layer's feed-forward is a gated MLP, `ffn_gate`,
     /// `ffn_up` and `ffn_down`, of width `n_ff` (`qwen4exp.feed_forward_length`).  A MoE model's `n_ff` is its experts' (and the shared
     /// expert's) width.  Nothing of the expert machinery (tiers, cache, pool, peers, profile, the experts section) exists for a dense one.
     bool dense() const { return n_expert == 0; }
+    int64_t trained_expert_used() const { return dense() ? 0 : n_expert_used; }
+    int64_t active_expert_used() const { return dense() ? 0 : (active_k > 0 ? active_k : n_expert_used); }
+    bool use_token_alpha() const {
+        return !dense() && norm_topk && expert_norm == ExpertNorm::TokenAlpha &&
+               active_expert_used() != n_expert_used;
+    }
     int64_t ffn_width() const { return n_ff; }   ///< the width of the gated MLP a layer runs besides its routed experts
     bool norm_topk = true;         ///< the router's ten weights are renormalised to sum to one (`expert_weights_norm`)
 
@@ -77,6 +86,11 @@ struct ModelGeometry {
     int64_t n_qsa_layers() const { return n_layers / qsa_interval; }
     int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
+
+/// Allowed runtime routed expert counts for P8-2 explicit switching (fail-closed outside this set).
+inline bool expert_count_allowed(int64_t k) {
+    return k == 4 || k == 6 || k == 8 || k == 12 || k == 16;
+}
 
 /// True for the full-attention layers.  the model definition gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and this is the first of the two.

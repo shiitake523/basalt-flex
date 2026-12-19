@@ -75,6 +75,7 @@ public:
     basalt::model::Result set_vram_change(const basalt::model::VramChange& c, int64_t& expert_slots,
                                           std::string& reply) override;
     basalt::model::Result set_ram_budget(const basalt::model::RamChange& c, std::string& reply) override;
+    basalt::model::Result set_expert_config(const basalt::model::ExpertChange& c, std::string& reply) override;
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;

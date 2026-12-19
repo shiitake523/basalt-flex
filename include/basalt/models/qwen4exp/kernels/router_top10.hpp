@@ -14,9 +14,10 @@ namespace basalt::kernels {
 
 // `stream` may be null, in which case the call synchronises before returning.  `ids` is (n_tokens, k) int32 and
 // `weights` is (n_tokens, k) f32, both device pointers.  k must be <= 64.
-/// `renorm` false leaves the ten weights as the softmax's probabilities (a router whose config does not renormalise).
+/// `renorm` false leaves the k weights as the softmax's probabilities (a router whose config does not renormalise).
+/// `norm_k` > 0 and != k with `renorm` true applies Watch Your Norms token_alpha (divides by max(sum(top-norm_k), 2^-14)).
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
-                  void* stream, bool renorm = true);
+                  void* stream, bool renorm = true, int norm_k = 0);
 
 
 }  // namespace basalt::kernels

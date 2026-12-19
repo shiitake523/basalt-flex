@@ -54,7 +54,7 @@ int QfnSession::window_rows_class(int rows) const {
 }
 
 std::pair<int, int> QfnSession::routed_experts() const {
-    return e_.g.dense() ? std::pair<int, int>{0, 0} : std::pair<int, int>{(int) e_.g.n_expert, (int) e_.g.n_expert_used};
+    return e_.g.dense() ? std::pair<int, int>{0, 0} : std::pair<int, int>{(int) e_.g.n_expert, (int) e_.g.active_expert_used()};
 }
 
 // a window whose experts the host plans holds at most kVerifyHostMaxT rows (the host dispatch's tables)
@@ -447,6 +447,13 @@ Result QfnSession::set_vram_change(const basalt::model::VramChange& c, int64_t& 
 Result QfnSession::set_ram_budget(const basalt::model::RamChange& c, std::string& reply) {
     std::string err;
     if (!e_.ram_command(c.budget_mib, reply, err, c.step_mib, c.shrink_only, c.reclaim_cache_mib))
+        return {Status::Error, err};
+    return {};
+}
+
+Result QfnSession::set_expert_config(const basalt::model::ExpertChange& c, std::string& reply) {
+    std::string err;
+    if (!e_.expert_command(c, reply, err))
         return {Status::Error, err};
     return {};
 }

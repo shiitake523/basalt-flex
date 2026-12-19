@@ -110,6 +110,24 @@ void Dflash2Drafter::clear_draft_graphs() {
     }
 }
 
+void Dflash2Drafter::reset_state() {
+    clear_draft_graphs();
+    if (stage_pending_) {
+        if (stage_done_ != nullptr) (void) cudaEventSynchronize(stage_done_);
+        stage_pending_ = false;
+        const std::lock_guard<std::mutex> lock(ctx_mu_);
+        ctx_.released();
+    }
+    const uint64_t bytes = ring_set_bytes();
+    for (size_t s = 0; s < rings_.size(); ++s) {
+        if (has_rings((int) s) && bytes > 0) {
+            (void) cudaMemset(rings_[s][0].k, 0, bytes);
+        }
+    }
+    for (Lane& ln : lane_) ln.at = 0;
+    batch_synced_ = true;
+}
+
 Dflash2Drafter::~Dflash2Drafter() {
     clear_draft_graphs();
     for (void* p : allocs_) cudaFree(p);

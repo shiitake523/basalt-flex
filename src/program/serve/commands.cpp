@@ -339,6 +339,22 @@ Flow Runtime::dispatch() {
         stats_tick(true);
         return Flow::next;
     }
+    if (line == "EXPERT" || line.rfind("EXPERT ", 0) == 0) {   // between requests only: switch active_k / expert_norm
+        std::string eerr;
+        if (batch_on()) eerr = "busy";
+        else {
+            const BusyScope busy_scope("expert");
+            expert_command(line, eerr);
+        }
+        if (!eerr.empty()) {
+            for (char& c : eerr)
+                if (c == ' ' || c == '\n' || c == '\r') c = '_';
+            std::printf("EXPERT status=error error=%s\n", eerr.c_str());
+        }
+        std::fflush(stdout);
+        stats_tick(true);
+        return Flow::next;
+    }
     if (line == "TRACE") {   // a flight-recorder dump on request, at any time (the reader thread set the state)
         // only an idle engine waits here: a wait while slots decode would make every active slot's gap as long
         // as the dump write, and its rounds run on this thread; gaps_flush after a later window answers instead.

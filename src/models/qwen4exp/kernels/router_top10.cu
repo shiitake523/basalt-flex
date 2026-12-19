@@ -57,7 +57,7 @@ constexpr int RT_MAX_THREADS = 512;
 /// One BLOCK per token, so the reductions have somewhere to happen.  `n_tokens` is 1 in decode; the grid keeps
 /// the batch case working without a second code path.
 __global__ void router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
-                                    int* __restrict__ ids, float* __restrict__ weights, bool renorm) {
+                                    int* __restrict__ ids, float* __restrict__ weights, bool renorm, int norm_k) {
     // **`s_taken` IS FIRST SO THE OTHER TWO KEEP THEIR ALIGNMENT WITHOUT AN OFFSET PARAMETER**, and `s_p`'s
     // existing `s_ex + n_expert` stays correct because it is relative to `s_ex`.  One byte per expert.
     extern __shared__ unsigned char s_raw[];
@@ -67,6 +67,7 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     __shared__ float s_red[RT_MAX_THREADS / 32];
     __shared__ int s_rid[RT_MAX_THREADS / 32];
     __shared__ double s_sum;
+    __shared__ double s_norm_sum;
 
     const int t = blockIdx.x;
     if (t >= n_tokens) return;
@@ -92,7 +93,11 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
 
     // ---- THE 512 EXPONENTIALS, ONCE EACH AND IN PARALLEL.  `exp` in double is software-emulated on this die
     // and was 5,632 serial calls before; it is 512 parallel ones now.
-    for (int e = tid; e < n_expert; e += nt) s_ex[e] = exp((double) l[e] - (double) mx);
+    const bool mx_fin = isfinite(mx);
+    for (int e = tid; e < n_expert; e += nt) {
+        const float le = l[e];
+        s_ex[e] = (mx_fin && isfinite(le)) ? exp((double) le - (double) mx) : 0.0;
+    }
     __syncthreads();
 
     // ---- the sum, ascending, on one thread: see the note above on why this is NOT parallelised.
@@ -100,38 +105,24 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
         double sum = 0.0;
         for (int e = 0; e < n_expert; ++e) sum += s_ex[e];
         s_sum = sum;
+        s_norm_sum = 0.0;
     }
     __syncthreads();
-    const float inv = (float) (1.0 / s_sum);
+    const float inv = (s_sum > 0.0 && isfinite(s_sum)) ? (float) (1.0 / s_sum) : 0.0f;
 
-    // ---- the selection, by rank.  `p[e] = (float)(s_ex[e] * inv)` reproduces the old expression exactly:
-    // `(float)(exp((double) l[e] - (double) mx) * inv)` with `inv` a FLOAT.
-    // ---- p[] ONCE.  The rank loop below compares every expert against every other, so computing
-    // `(float) (s_ex[f] * inv)` INSIDE it did **512 x 512 = 262,144** double multiplies and float converts per
-    // token per layer instead of 512 - and a consumer die runs FP64 at a small fraction of FP32, which is why
-    // this was worth more than the branch.  The shared load stays either way; the ARITHMETIC is what goes.
-    //
-    // THIS IS BIT-IDENTICAL, not merely equivalent: `p[e]` is the same expression it was, computed once instead
-    // of 513 times, and the comparisons then see exactly the same floats.
     float* s_p = (float*) (s_ex + n_expert);
-    for (int e = tid; e < n_expert; e += nt) s_p[e] = (float) (s_ex[e] * inv);
+    for (int e = tid; e < n_expert; e += nt) {
+        const float pv = (float) (s_ex[e] * inv);
+        s_p[e] = isfinite(pv) && pv > 0.0f ? pv : 0.0f;
+    }
     __syncthreads();
 
-    // ================================ THE SELECTION, IN k PASSES ================================
-    //
-    // **A RANK-BY-COUNTING LOOP COMPARES EVERY EXPERT AGAINST EVERY OTHER**: 512 x 512 = 262,144 shared
-    // loads and compares per token per layer, to choose ten things out of 512 - the largest single cost in
-    // `moe_route`.  Hoisting the FP64 arithmetic out of that loop helps, but **the O(n^2) STRUCTURE is what
-    // costs.**
-    //
-    // `k` passes of a block-wide argmax is 10 x 512 = 5,120 compares - **51x less work** - and it produces the
-    // SAME ORDER.  That is the whole correctness argument: scanning `e` ascending with a strict `>` keeps the
-    // LOWEST index on a tie, which is exactly the rule the rank loop spelled out as
-    // `else if (f < e && pf == pe) ++rank`.  A stable descending top-k, ties by index.
     for (int e = tid; e < n_expert; e += nt) s_taken[e] = 0;
     __syncthreads();
 
-    for (int i = 0; i < k; ++i) {
+    const int nk = (renorm && norm_k > 0 && norm_k <= n_expert) ? norm_k : k;
+    const int k_scan = (nk > k) ? nk : k;
+    for (int i = 0; i < k_scan; ++i) {
         float bv = -INFINITY;
         int bi = n_expert;               // a sentinel that loses to every real index
         for (int e = tid; e < n_expert; e += nt) {
@@ -163,8 +154,12 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
                         if (!s_taken[e]) { ix = e; break; }
                     }
                 }
-                ids[(size_t) t * k + i] = ix;
-                weights[(size_t) t * k + i] = v;
+                const float pv = (isfinite(v) && v > 0.0f) ? v : 0.0f;
+                if (i < k) {
+                    ids[(size_t) t * k + i] = ix;
+                    weights[(size_t) t * k + i] = pv;
+                }
+                if (i < nk) s_norm_sum += (double) pv;
                 if (ix < n_expert) s_taken[ix] = 1;
             }
         }
@@ -174,9 +169,7 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
 
     // ---- renormalise, with ggml's lower clamp.  Order preserved.
     if (renorm && tid == 0) {
-        double s = 0.0;
-        for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
-        const double sc = fmax(s, 6.103515625e-05);       // 2**-14
+        const double sc = fmax(s_norm_sum, 6.103515625e-05);       // 2**-14
         for (int i = 0; i < k; ++i)
             weights[(size_t) t * k + i] = (float) ((double) weights[(size_t) t * k + i] / sc);
     }
@@ -188,10 +181,10 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
 }  // namespace
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
-                  void* stream, bool renorm) {
+                  void* stream, bool renorm, int norm_k) {
     if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
-    if (k > 64) {
-        basalt::log::error("basalt", "router_top10: k %d exceeds the kernel's 64", k);
+    if (k > 64 || norm_k < 0 || norm_k > 64) {
+        basalt::log::error("basalt", "router_top10: k %d / norm_k %d exceeds the kernel's 64", k, norm_k);
         std::exit(1);
     }
     if (n_expert > RT_MAX_THREADS * 64) {
@@ -220,7 +213,7 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         }
     }
     router_top10_kernel<<<(unsigned) n_tokens, threads, smem, (cudaStream_t) stream>>>(
-        logits, n_tokens, n_expert, k, ids, weights, renorm);
+        logits, n_tokens, n_expert, k, ids, weights, renorm, norm_k);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "router_top10 launch: %s", cudaGetErrorString(e));

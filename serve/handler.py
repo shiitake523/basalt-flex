@@ -83,6 +83,7 @@ OWN_PAGE_ROUTES = {
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/ram": "the RAM tier of the experts can be resized",
+    "/v1/expert": "the active expert count can be changed",
     "/v1/trace": "a trace dump can be written",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
@@ -839,6 +840,28 @@ def make_handler(target: Service | Router):
                         self._json(409, {"error": {"type": "stale_engine", "message": str(e)}})
                     except TimeoutError as e:
                         self._json(504, {"error": {"type": "server_error", "message": str(e)}})
+                    except EngineDied as e:
+                        self._json(503, {"error": {"type": "server_error", "message": str(e)}})
+                    return
+                if path == "/v1/expert":                     # idle-only switch of active routed expert count
+                    unknown = sorted(set(req) - {"expert_count", "expert_norm"})
+                    if unknown:
+                        raise ValueError(f"/v1/expert: unknown field(s) {', '.join(unknown)} "
+                                         "(it takes expert_count and optional expert_norm)")
+                    if "expert_count" not in req:
+                        raise ValueError("expert_count: required (one of 4, 6, 8, 12, 16)")
+                    k = req["expert_count"]
+                    if isinstance(k, bool) or not isinstance(k, int) or k not in (4, 6, 8, 12, 16):
+                        raise ValueError("expert_count: expected one of 4, 6, 8, 12, 16")
+                    norm = req.get("expert_norm")
+                    if norm is not None and (not isinstance(norm, str) or norm not in ("none", "token_alpha")):
+                        raise ValueError("expert_norm: expected 'none', 'token_alpha', or null")
+                    try:
+                        self._json(200, router.expert(k, norm))
+                    except ModelBusy as e:
+                        self._json(409, {"error": {"type": "busy", "message": str(e)}})
+                    except ValueError as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return

@@ -2826,6 +2826,16 @@ class UsageAndStatus(unittest.TestCase):
             self.engine.info = {"elastic_kv_ceiling": cells}
             self.assertEqual(json.loads(self.request("/v1/status")[1])["context"]["elastic_kv_ceiling"], cells)
 
+    def test_v1_status_expert_k_fields(self):
+        """/v1/status exposes expert_count, trained_expert_count and expert_norm from INFO."""
+        self.assertFalse(hasattr(self.engine, "info"))
+        self.addCleanup(delattr, self.engine, "info")
+        self.engine.info = {"expert_count": 12, "trained_expert_count": 8, "expert_norm": "token_alpha"}
+        s = json.loads(self.request("/v1/status")[1])
+        self.assertEqual(s["expert_count"], 12)
+        self.assertEqual(s["trained_expert_count"], 8)
+        self.assertEqual(s["expert_norm"], "token_alpha")
+
     def test_no_clock(self):
         """An engine without a clock (MockEngine): no timings, nothing cached."""
         tok = ByteTokenizer()
