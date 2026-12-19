@@ -13,29 +13,41 @@ Flow Request::read_prompt() {
         return Flow::error;
     }
 
-    req_sp.greedy = req_temperature <= 0.0f;
-    req_sp.temperature = req_temperature;
-    req_sp.top_p = req_top_p;
-    req_sp.top_k = req_top_k;
-    req_sp.seed = req_seed_given ? req_seed
-                                 : (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
-    req_sp.draw_drafts = !req_seed_given;   // a given seed fixes the reply at any window (sampler.hpp)
-    req_sp.min_p = req_min_p;
-    req_sp.penalty_last_n = req_penalty_last_n;   // 0..kPenaltyWindowCap: request_parse refuses a wider window
-    req_sp.penalty_repeat = req_penalty_repeat;
-    req_sp.penalty_freq = req_penalty_freq;
-    req_sp.penalty_present = req_penalty_present;
-    req_sp.tfs_z = req_tfs;
-    req_sp.typical_p = req_typical;
-    req_sp.top_a = req_top_a;
-    req_sp.xtc_prob = req_xtc_prob;
-    req_sp.xtc_thresh = req_xtc_thresh;
-    req_sp.dyna_low = req_dyna_low;
-    req_sp.dyna_high = req_dyna_high;
-    req_sp.dyna_exp = req_dyna_exp;
-    req_sp.smooth_factor = req_smooth_factor;
-    req_sp.smooth_curve = req_smooth_curve;
-    req_sp.counter = 0;
+    const uint64_t req_seed_eff =
+        req_seed_given ? req_seed
+                       : (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count();
+    const bool draw_drafts = !req_seed_given;   // a given seed fixes the reply at any window (sampler.hpp)
+
+    RawSamplingFields main_fields;
+    main_fields.temperature = req_temperature;
+    main_fields.top_p = req_top_p;
+    main_fields.top_k = req_top_k;
+    main_fields.min_p = req_min_p;
+    main_fields.penalty_last_n = req_penalty_last_n;   // 0..kPenaltyWindowCap: request_parse refuses a wider window
+    main_fields.penalty_repeat = req_penalty_repeat;
+    main_fields.penalty_freq = req_penalty_freq;
+    main_fields.penalty_present = req_penalty_present;
+    main_fields.tfs = req_tfs;
+    main_fields.typical = req_typical;
+    main_fields.top_a = req_top_a;
+    main_fields.xtc_prob = req_xtc_prob;
+    main_fields.xtc_thresh = req_xtc_thresh;
+    main_fields.dyna_low = req_dyna_low;
+    main_fields.dyna_high = req_dyna_high;
+    main_fields.dyna_exp = req_dyna_exp;
+    main_fields.smooth_factor = req_smooth_factor;
+    main_fields.smooth_curve = req_smooth_curve;
+
+    req_phase = PhaseSamplingState{};
+    req_phase.thinking_sp = build_sampler_params(main_fields, req_seed_eff, draw_drafts);
+    if (req_think_end_id >= 0) {
+        req_phase.enabled = true;
+        req_phase.think_end_id = req_think_end_id;
+        req_phase.in_thinking = (req_phase_start != 0);
+        req_phase.answer_sp = build_sampler_params(req_ans, req_seed_eff, draw_drafts);
+    }
+    req_sp = req_phase.active();
+    req_temperature = req_sp.temperature;
     if (const Flow flow = set_sampling(); flow != Flow::proceed) return flow;
     cancelled = false;
     // The prompt is read in two parts when it has a turn boundary past `resume` (turn_boundary): up to the conversation

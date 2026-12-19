@@ -134,6 +134,10 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
             basalt::kernels::SamplerParams sp;
             sp.greedy = true;
             if (r.sampling != nullptr) sp = *r.sampling;
+            if (!sp.greedy && sp.temperature > 0.0f &&
+                basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
+                (!ver.reserve_wide_sampler(e) || (pipe_on && !ver_b.reserve_wide_sampler(e))))
+                return false;
             ver.set_slot_sampling(s.b_, sp);
         }
         lens[i] = r.n_tokens;

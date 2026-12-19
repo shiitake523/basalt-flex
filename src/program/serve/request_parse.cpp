@@ -45,6 +45,15 @@ Flow Request::parse() {
     req_dyna_exp = 1.0f;
     req_smooth_factor = 0.0f;
     req_smooth_curve = 1.0f;
+    req_think_end_id = -1;
+    req_phase_start = 1;
+    req_ans_given = false;
+    req_ans = RawSamplingFields{};
+    req_phase = PhaseSamplingState{};
+    bool think_end_given = false;
+    bool phase_given = false;
+    bool phase_bad = false;
+    bool think_end_bad = false;
     req_bias_present = false;
     req_reply = -1;         // reply=N: the ids past the first N are the reply this request continues, the server's close tokens included
     req_gprompt = -1;       // gprompt=N: the first N ids are the prompt, the rest tokens the request has already generated
@@ -94,6 +103,40 @@ Flow Request::parse() {
             else if (key == "dyna_exp") req_dyna_exp = fv;
             else if (key == "sm_f") req_smooth_factor = fv;
             else if (key == "sm_c") req_smooth_curve = fv;
+            else if (key == "think_end_id") {
+                think_end_given = true;
+                char* te_end = nullptr;
+                const long long tid = std::strtoll(tok.c_str() + eq + 1, &te_end, 10);
+                if (te_end == tok.c_str() + eq + 1 || *te_end != '\0' || tid < 0 || tid >= runtime_.n_vocab)
+                    think_end_bad = true;
+                else
+                    req_think_end_id = (int32_t) tid;
+            }
+            else if (key == "phase") {
+                phase_given = true;
+                const std::string pv = tok.substr(eq + 1);
+                if (pv == "0") req_phase_start = 0;
+                else if (pv == "1") req_phase_start = 1;
+                else phase_bad = true;
+            }
+            else if (key == "ans_temperature") { req_ans.temperature = fv; req_ans_given = true; }
+            else if (key == "ans_top_p") { req_ans.top_p = fv; req_ans_given = true; }
+            else if (key == "ans_top_k") { req_ans.top_k = std::atoi(tok.c_str() + eq + 1); req_ans_given = true; }
+            else if (key == "ans_min_p") { req_ans.min_p = fv; req_ans_given = true; }
+            else if (key == "ans_penalty_last_n") { req_ans.penalty_last_n = std::atoi(tok.c_str() + eq + 1); req_ans_given = true; }
+            else if (key == "ans_penalty_repeat") { req_ans.penalty_repeat = fv; req_ans_given = true; }
+            else if (key == "ans_penalty_freq") { req_ans.penalty_freq = fv; req_ans_given = true; }
+            else if (key == "ans_penalty_present") { req_ans.penalty_present = fv; req_ans_given = true; }
+            else if (key == "ans_tfs") { req_ans.tfs = fv; req_ans_given = true; }
+            else if (key == "ans_typ") { req_ans.typical = fv; req_ans_given = true; }
+            else if (key == "ans_top_a") { req_ans.top_a = fv; req_ans_given = true; }
+            else if (key == "ans_xtc_p") { req_ans.xtc_prob = fv; req_ans_given = true; }
+            else if (key == "ans_xtc_t") { req_ans.xtc_thresh = fv; req_ans_given = true; }
+            else if (key == "ans_dyna_lo") { req_ans.dyna_low = fv; req_ans_given = true; }
+            else if (key == "ans_dyna_hi") { req_ans.dyna_high = fv; req_ans_given = true; }
+            else if (key == "ans_dyna_exp") { req_ans.dyna_exp = fv; req_ans_given = true; }
+            else if (key == "ans_sm_f") { req_ans.smooth_factor = fv; req_ans_given = true; }
+            else if (key == "ans_sm_c") { req_ans.smooth_curve = fv; req_ans_given = true; }
             else if (key == "seed") { req_seed = std::strtoull(tok.c_str() + eq + 1, nullptr, 10); req_seed_given = true; }
             else if (key == "relax") req_relax = fv;
             else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
@@ -107,47 +150,35 @@ Flow Request::parse() {
     }
 
     // a sampling value out of range is refused, never changed (the server refuses it first: config.checked_sampling)
-    const char* bad = nullptr;
-    if (!std::isfinite(req_temperature) || req_temperature < 0.0f) bad = "temperature: a number >= 0";
-    else if (!(req_top_p > 0.0f && req_top_p <= 1.0f)) bad = "top_p: 0 < top_p <= 1";
-    else if (req_top_k < -1) bad = "top_k: an integer >= 0 (0 or -1 = off)";
-    else if (!(req_min_p >= 0.0f && req_min_p <= 1.0f)) bad = "min_p: 0 <= min_p <= 1";
-    else if (req_penalty_last_n < 0 || req_penalty_last_n > runtime_.kPenaltyWindowCap)
-        bad = "penalty_last_n: 0 to the engine's penalty window (4096)";
-    else if (!std::isfinite(req_penalty_repeat) || req_penalty_repeat <= 0.0f) bad = "penalty_repeat: a number > 0";
-    else if (!std::isfinite(req_penalty_freq) || !std::isfinite(req_penalty_present))
-        bad = "penalty_freq, penalty_present: numbers";
-    else if (!std::isfinite(req_tfs) || req_tfs < 0.0f || req_tfs > 1.0f) bad = "tfs: 0 <= tfs <= 1 (0 or 1 = off)";
-    else if (!std::isfinite(req_typical) || req_typical < 0.0f || req_typical > 1.0f)
-        bad = "typ: 0 <= typical <= 1 (0 or 1 = off)";
-    else if (!std::isfinite(req_top_a) || req_top_a < 0.0f || req_top_a > 1.0f) bad = "top_a: 0 <= top_a <= 1";
-    else if (!std::isfinite(req_xtc_prob) || req_xtc_prob < 0.0f || req_xtc_prob > 1.0f)
-        bad = "xtc_p: 0 <= xtc_p <= 1";
-    else if (!std::isfinite(req_xtc_thresh) || req_xtc_thresh < 0.0f || req_xtc_thresh > 0.5f)
-        bad = "xtc_t: 0 <= xtc_t <= 0.5";
-    else if (!std::isfinite(req_dyna_low) || !std::isfinite(req_dyna_high) || req_dyna_low < 0.0f || req_dyna_high < 0.0f)
-        bad = "dyna_lo, dyna_hi: numbers >= 0";
-    else if (!std::isfinite(req_dyna_exp) || req_dyna_exp < 0.0f) bad = "dyna_exp: a number >= 0";
-    else if (!std::isfinite(req_smooth_factor) || req_smooth_factor < 0.0f) bad = "sm_f: a number >= 0";
-    else if (!std::isfinite(req_smooth_curve)) bad = "sm_c: a number";
-    else if (!runtime_.o.more_samplers &&
-             ((req_tfs > 0.0f && req_tfs < 1.0f) || (req_typical > 0.0f && req_typical < 1.0f) || req_top_a > 0.0f ||
-              req_xtc_prob > 0.0f || req_dyna_low != req_dyna_high || req_smooth_factor > 0.0f))
-        bad = "tfs, typ, top_a, xtc_p, dyna_*, sm_f: start the engine with --more-samplers on";
-    else if ((req_tfs > 0.0f && req_tfs < 1.0f) || (req_typical > 0.0f && req_typical < 1.0f) || req_top_a > 0.0f ||
-             req_xtc_prob > 0.0f) {
-        // the list filters run on the top_k survivors (koboldcpp's chain applies them after top_k too); the
-        // wide path (top_k off or over 64) does not carry them
-        if (req_top_k <= 0 || req_top_k > basalt::kernels::kSamplerNarrowMax)
-            bad = "tfs, typ, top_a, xtc_p: the list filters need top_k 1..64";
-    } else if (req_dyna_low != req_dyna_high || req_smooth_factor > 0.0f) {
-        // dynatemp and smoothing reshape the list the pick softmaxes; the engine implements them on the
-        // narrow path only (the same list scope), so they are refused on the wide path too
-        if (req_top_k <= 0 || req_top_k > basalt::kernels::kSamplerNarrowMax)
-            bad = "dyna_lo/dyna_hi, sm_f: the dynamic temperature needs top_k 1..64";
-    }
-    else if (!(req_relax >= 0.0f && req_relax <= 1.0f)) bad = "relax: 0..1";
-    else if (req_logprobs < -1 || req_logprobs > kMaxTopLogprobs) bad = "logprobs: 0 to 20 alternatives";
+    RawSamplingFields main_fields;
+    main_fields.temperature = req_temperature;
+    main_fields.top_p = req_top_p;
+    main_fields.top_k = req_top_k;
+    main_fields.min_p = req_min_p;
+    main_fields.penalty_repeat = req_penalty_repeat;
+    main_fields.penalty_freq = req_penalty_freq;
+    main_fields.penalty_present = req_penalty_present;
+    main_fields.penalty_last_n = req_penalty_last_n;
+    main_fields.tfs = req_tfs;
+    main_fields.typical = req_typical;
+    main_fields.top_a = req_top_a;
+    main_fields.xtc_prob = req_xtc_prob;
+    main_fields.xtc_thresh = req_xtc_thresh;
+    main_fields.dyna_low = req_dyna_low;
+    main_fields.dyna_high = req_dyna_high;
+    main_fields.dyna_exp = req_dyna_exp;
+    main_fields.smooth_factor = req_smooth_factor;
+    main_fields.smooth_curve = req_smooth_curve;
+
+    const char* bad = validate_sampling_fields(main_fields, runtime_.kPenaltyWindowCap, runtime_.o.more_samplers);
+    if (bad == nullptr && think_end_bad) bad = "think_end_id: an integer in 0..n_vocab-1";
+    else if (bad == nullptr && phase_bad) bad = "phase: 0 (answer) or 1 (thinking)";
+    else if (bad == nullptr && (req_ans_given || phase_given) && !think_end_given)
+        bad = "ans_* / phase: require think_end_id";
+    else if (bad == nullptr && think_end_given)
+        bad = validate_sampling_fields(req_ans, runtime_.kPenaltyWindowCap, runtime_.o.more_samplers);
+    else if (bad == nullptr && !(req_relax >= 0.0f && req_relax <= 1.0f)) bad = "relax: 0..1";
+    else if (bad == nullptr && (req_logprobs < -1 || req_logprobs > kMaxTopLogprobs)) bad = "logprobs: 0 to 20 alternatives";
     if (bad != nullptr) {
         std::printf("ERR sampling %s\n", bad);
         return Flow::next;

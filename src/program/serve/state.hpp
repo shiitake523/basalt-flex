@@ -30,6 +30,7 @@
 #include "basalt/spec/draft_policy.hpp"
 #include "basalt/spec/suffix_drafter.hpp"
 
+#include "phase_sampling.hpp"
 #include "ram_mid.hpp"
 
 #include <cuda_runtime.h>
@@ -408,6 +409,7 @@ public:
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
+        PhaseSamplingState phase{};    ///< P8-3: optional thinking/answer phase sampling state
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE
         // the request's part before the slot, for the summary line its end prints (as a solo request's): the prompt clause,

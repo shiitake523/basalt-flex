@@ -73,7 +73,7 @@ Flow Request::decode_loop(B& b) {
                 if (most >= 2) {
                     const int n_in = T - 1;
                     const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, max_new - produced_n - 1));
-                    const bool allow_extend = from_sfx || req_sp.greedy || req_temperature <= 0.0f;
+                    const bool allow_extend = from_sfx || req_sp.greedy || req_sp.temperature <= 0.0f;
                     const int max_extend_kept = allow_extend ? b.grammar_extend_limit(n_in, from_sfx, sfx_match) : 0;
                     const auto gr = gguard->refine_drafts(window.data() + 1, n_in, cap, b.can_grammar_draft(),
                                                           allow_extend, true, max_extend_kept);
@@ -134,10 +134,14 @@ Flow Request::decode_loop(B& b) {
         } else if constexpr (kSpec) {
             a = b.accept_drafts(T);
         }
+        // P8-3: truncate uncommitted draft rows past </think> BEFORE grammar scanning so the grammar automaton
+        // and KV/GDN/DFlash2 commit advance only through the boundary token drawn under thinking_sp.
+        int phase_discarded = 0;
+        if (ppl == nullptr) phase_discarded += req_phase.clip_before_grammar(outv.data(), e0, a);
         int emit_a = a;   // last row whose pick is emitted (< e0 if grammar hits a dead end on row e0)
         if (gguard != nullptr && gguard->on() && ppl == nullptr) {
             bool cont_ok = false;
-            if constexpr (kSpec) cont_ok = e0 == 0 && b.can_continue_after_redraw(req_sp.greedy || req_temperature <= 0.0f);
+            if constexpr (kSpec) cont_ok = e0 == 0 && b.can_continue_after_redraw(req_sp.greedy || req_sp.temperature <= 0.0f);
             int scan_from = e0;
             bool first_scan = true;
             while (scan_from <= a) {
@@ -171,11 +175,12 @@ Flow Request::decode_loop(B& b) {
                 emit_a = a = miss;
                 ++grammar_resamples;
                 const ReplyRows cur_rr = reply_rows(outv.data(), e0, miss, produced_n, max_new, eos_ids, false);
-                if (!cont_ok || miss + 1 >= T || window[(size_t) miss + 1] != gtok || cur_rr.ends ||
+                if (!cont_ok || req_phase.is_boundary_token(gtok) || miss + 1 >= T || window[(size_t) miss + 1] != gtok || cur_rr.ends ||
                     produced_n + cur_rr.emit >= max_new)
                     break;
                 a = miss + 1;
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+                phase_discarded += req_phase.clip_before_grammar(outv.data(), miss + 1, a);
                 emit_a = a;
                 scan_from = miss + 1;
             }
@@ -214,6 +219,15 @@ Flow Request::decode_loop(B& b) {
         // last pick, and that pick is the next token, as at any window's end
         const ReplyRows rr = reply_rows(outv.data(), e0, emit_a, produced_n, max_new, eos_ids, ppl != nullptr);
         const int keep = grammar_dead ? std::max(e0 + 1, rr.keep) : rr.keep;
+        if (ppl == nullptr && rr.emit > 0 &&
+            req_phase.commit_window(outv.data(), e0, e0 + rr.emit - 1, produced_n, phase_discarded)) {
+            req_sp = req_phase.active();
+            req_temperature = req_sp.temperature;
+            hist_n = req_phase.active_penalty_last_n();
+            basalt::log::info("basalt serve",
+                              "phase sampling switched thinking -> answer at token %lld (think_end_id=%d, discarded_drafts=%d)",
+                              (long long) req_phase.switch_token_index, (int) req_phase.think_end_id, phase_discarded);
+        }
         // the draft launches first; the commit, the adaptive round and the output go in its shadow
         const bool will_draft = !grammar_dead && !rr.ends && produced_n + rr.emit < max_new;
         if constexpr (kSpec) b.note_draft_probs(from_sfx, n_neural);

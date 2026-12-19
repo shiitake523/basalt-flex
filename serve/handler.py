@@ -1121,6 +1121,7 @@ def make_handler(target: Service | Router):
             checked_n(req)                                   # and an n other than 1: one choice per request
             include_usage = checked_stream_options(req)       # and a stream_options that is not an object
             self.svc.require_more_samplers(req)              # likewise a sampler the server was not started for
+            self.svc.require_phase_sampling(req)             # and phase sampling on a dialect/engine without </think> id
             checked_return_progress(req)                      # and a return_progress that is not a boolean
             max_new = _checked_max_tokens(req, "max_completion_tokens", "max_tokens")   # 0/-1: the rest of the context
             req[GRAMMAR_KEY] = self._explicit_grammar(req, self.svc.grammar_for(
@@ -1306,6 +1307,7 @@ def make_handler(target: Service | Router):
             try:
                 checked_sampling(req)
                 self.svc.require_more_samplers(req)
+                self.svc.require_phase_sampling(req)
             except ValueError as e:
                 raise ResponsesError(str(e), str(e).split(":")[0]) from None
             req[LOGPROBS_KEY] = responses_api.requested_logprobs(req)

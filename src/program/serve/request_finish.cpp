@@ -162,7 +162,8 @@ Flow Request::complete() {
             sl = BSlot{};
             sl.sfx = std::move(sfx);
             sl.active = true;
-            sl.pen_n = req_sp.penalty_last_n;
+            sl.phase = req_phase;
+            sl.pen_n = sl.phase.active_penalty_last_n();
             slot_init(sl);
             sl.x = x;
             sl.p = p;

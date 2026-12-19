@@ -14,6 +14,7 @@ from typing import Iterator
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, PartialVramChange, StaleEngine, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
+from serve.engine.process import PHASE_SAMPLING_KEY
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, ends_in_a_quote, forced_call,
@@ -368,6 +369,54 @@ class Service:
         if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp == 0:
             defaults = {k: v for k, v in defaults.items() if k not in GREEDY_DROPS}
         return {**defaults, **req_values}
+
+    def think_end_token_id(self) -> int | None:
+        """Resolve the single boundary token id for </think> (or the dialect's reasoning_close) via tokenizer;
+        None if the dialect has no single-token thinking closer."""
+        raw = (getattr(self.dialect, "reasoning_close", "") or "").strip()
+        tok = getattr(self, "tok", None)
+        if not raw or tok is None or not hasattr(tok, "encode"):
+            return None
+        try:
+            ids = tok.encode(raw, parse_special=True)
+        except Exception:
+            return None
+        if isinstance(ids, (list, tuple)) and len(ids) == 1 and isinstance(ids[0], int) and ids[0] >= 0:
+            return int(ids[0])
+        return None
+
+    def phase_sampling_supported(self) -> bool:
+        """Whether this service's dialect/tokenizer and engine support phase-aware sampling."""
+        if self.think_end_token_id() is None:
+            return False
+        info = getattr(self.engine, "info", None) or {}
+        if "context" in info and not info.get("phase_sampling"):
+            return False
+        return True
+
+    def require_phase_sampling(self, req: dict) -> None:
+        """Fail-closed check when thinking_sampling or answer_sampling is explicitly requested."""
+        if req.get("thinking_sampling") is None and req.get("answer_sampling") is None:
+            return
+        if self.think_end_token_id() is None:
+            raise ValueError("phase sampling (thinking_sampling/answer_sampling) requires a single </think> "
+                             "boundary token, which this model/dialect does not provide")
+        info = getattr(self.engine, "info", None) or {}
+        if "context" in info and not info.get("phase_sampling"):
+            raise ValueError("phase sampling is not supported by this engine")
+
+    def resolve_phase_sampling(self, sampling: dict | None) -> tuple[dict | None, dict | None, dict | None]:
+        """Return (base_sampling, thinking_eff, answer_eff). When neither override is set, returns
+        (self.with_defaults(sampling), None, None) so the default single-sampler path has zero overhead."""
+        if not isinstance(sampling, dict) or (
+                sampling.get("thinking_sampling") is None and sampling.get("answer_sampling") is None):
+            return self.with_defaults(sampling), None, None
+        base = {k: v for k, v in sampling.items() if k not in ("thinking_sampling", "answer_sampling")}
+        t_ov = {k: v for k, v in (sampling.get("thinking_sampling") or {}).items() if v is not None}
+        a_ov = {k: v for k, v in (sampling.get("answer_sampling") or {}).items() if v is not None}
+        think_eff = self.with_defaults({**base, **t_ov})
+        ans_eff = self.with_defaults({**base, **a_ov})
+        return think_eff, think_eff, ans_eff
 
     def answer_reserve(self, max_new: int) -> int:
         """The tokens of a thinking reply's cap `max_new` kept for its answer (0: none)."""
@@ -1633,6 +1682,7 @@ class Service:
             "allowed_expert_counts": list(ALLOWED_EXPERT_COUNTS),
             "structured_output": {"formats": ["json_object", "json_schema"], "method": "grammar",
                                   "constrained_decoding": bool(self.grammar_engine), "stream_buffered": False},
+            "phase_sampling": self.phase_sampling_supported(),
             "engine": info.get("version"),
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
@@ -2055,7 +2105,11 @@ class Service:
         budget_asked = budget           # the request's own budget, before the answer room
         budget_req = sampling
         budget_ready = False
-        sampling = self.with_defaults(sampling)
+        sampling, think_sampling, answer_sampling = self.resolve_phase_sampling(sampling)
+        phase_on = think_sampling is not None and answer_sampling is not None
+        phase_think_end_id = self.think_end_token_id() if phase_on else None
+        if phase_on and phase_think_end_id is None:
+            raise ValueError("phase sampling requires a single </think> boundary token, which this model/dialect does not provide")
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
         detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
@@ -2244,9 +2298,29 @@ class Service:
                             cap = max(1, budget - thought)
                         if pin_session:
                             more = {**more, "pin_session": True}
-                        gen = self.engine.generate(prompt, cap, sampling, cancel, embeddings=emb,
+                        pass_sampling = sampling
+                        if phase_on:
+                            einfo = getattr(self.engine, "info", None) or {}
+                            if "context" in einfo and not einfo.get("phase_sampling"):
+                                raise ValueError("phase sampling is not supported by this engine")
+                            runtime_meta = {k: sampling[k] for k in (
+                                GRAMMAR_KEY, GPROMPT_KEY, BIAS_KEY, LOGPROBS_KEY, REPLY_KEY)
+                                if isinstance(sampling, dict) and k in sampling}
+                            if thinking and may_think:
+                                pass_sampling = {
+                                    **think_sampling,
+                                    **runtime_meta,
+                                    PHASE_SAMPLING_KEY: {
+                                        "think_end_id": phase_think_end_id,
+                                        "phase": 1,
+                                        "answer": answer_sampling,
+                                    },
+                                }
+                            else:
+                                pass_sampling = {**answer_sampling, **runtime_meta}
+                        gen = self.engine.generate(prompt, cap, pass_sampling, cancel, embeddings=emb,
                                                    session=session, **more) if emb \
-                            else self.engine.generate(prompt, cap, sampling, cancel, session=session, **more)
+                            else self.engine.generate(prompt, cap, pass_sampling, cancel, session=session, **more)
                         n_pass0 = n
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
                         over = False                    # the budget was reached in a pass it does not cap: stopping soon

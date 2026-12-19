@@ -192,6 +192,7 @@ def stamped_writer(log):
 
 REQUEST_LINES = False    # --request-lines: echo each request's DONE figures on stdout
 PENALTY_LAST_N_DEFAULT = 64  # the penalty window of a request that sets a penalty but no penalty_last_n
+PHASE_SAMPLING_KEY = "_phase_sampling"  # P8-3: {"think_end_id": int, "phase": 0|1, "answer": dict}
 
 
 def _number(v) -> bool:
@@ -1178,23 +1179,21 @@ class ProcessEngine:
                 self._release_control()
 
     @staticmethod
-    def sampling_keys(sampling: dict) -> str:
-        """The GEN line's sampling keys, each value as sent (the handler refused what is out of range,
-        config.checked_sampling); a field left out is not sent.  A temperature of 0 is greedy, as an absent one;
-        penalties that change nothing (repetition 1, frequency and presence 0) are not sent."""
+    def _sampler_field_keys(sampling: dict, prefix: str = "") -> str:
+        """Serialize core sampler parameters with an optional key prefix ('' for base/thinking, 'ans_' for answer)."""
         keys = ""
         t = sampling.get("temperature")
         if _number(t) and float(t) > 0.0:
-            keys += f" temperature={float(t)!r}"
+            keys += f" {prefix}temperature={float(t)!r}"
         tp = sampling.get("top_p")
         if _number(tp):
-            keys += f" top_p={float(tp)!r}"
+            keys += f" {prefix}top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if _number(tk) and tk == int(tk):
-            keys += f" top_k={int(tk)}"
+            keys += f" {prefix}top_k={int(tk)}"
         mp = sampling.get("min_p")
         if _number(mp):
-            keys += f" min_p={float(mp)!r}"
+            keys += f" {prefix}min_p={float(mp)!r}"
         rp = sampling.get("repetition_penalty")
         rp_on = _number(rp) and float(rp) != 1.0
         pf = sampling.get("frequency_penalty")
@@ -1202,47 +1201,62 @@ class ProcessEngine:
         pp = sampling.get("presence_penalty")
         pp_on = _number(pp) and float(pp) != 0.0
         if rp_on:
-            keys += f" penalty_repeat={float(rp)!r}"
+            keys += f" {prefix}penalty_repeat={float(rp)!r}"
         if pf_on:
-            keys += f" penalty_freq={float(pf)!r}"
+            keys += f" {prefix}penalty_freq={float(pf)!r}"
         if pp_on:
-            keys += f" penalty_present={float(pp)!r}"
+            keys += f" {prefix}penalty_present={float(pp)!r}"
         if rp_on or pf_on or pp_on:
             # the window the penalties count over: the request's, else llama.cpp's default
             pln = sampling.get("penalty_last_n")
-            keys += f" penalty_last_n={int(pln) if _number(pln) else PENALTY_LAST_N_DEFAULT}"
-        seed = sampling.get("seed")
-        if _number(seed) and seed == int(seed):
-            keys += f" seed={int(seed)}"
+            keys += f" {prefix}penalty_last_n={int(pln) if _number(pln) else PENALTY_LAST_N_DEFAULT}"
+        if not prefix:
+            seed = sampling.get("seed")
+            if _number(seed) and seed == int(seed):
+                keys += f" seed={int(seed)}"
         # the horde/koboldcpp filters and the dynamic temperature + smoothing (the engine refuses a list
         # filter or a dynamic temperature on the wide path; config.checked_sampling validates the ranges)
         z = sampling.get("tfs")
         if _number(z) and 0.0 < float(z) < 1.0:
-            keys += f" tfs={float(z)!r}"
+            keys += f" {prefix}tfs={float(z)!r}"
         ty = sampling.get("typical")
         if _number(ty) and 0.0 < float(ty) < 1.0:
-            keys += f" typ={float(ty)!r}"
+            keys += f" {prefix}typ={float(ty)!r}"
         ta = sampling.get("top_a")
         if _number(ta) and float(ta) > 0.0:
-            keys += f" top_a={float(ta)!r}"
+            keys += f" {prefix}top_a={float(ta)!r}"
         xp = sampling.get("xtc_probability")
         if _number(xp) and float(xp) > 0.0:
-            keys += f" xtc_p={float(xp)!r}"
+            keys += f" {prefix}xtc_p={float(xp)!r}"
             xt = sampling.get("xtc_threshold")
             if _number(xt) and float(xt) > 0.0:
-                keys += f" xtc_t={float(xt)!r}"
+                keys += f" {prefix}xtc_t={float(xt)!r}"
         lo, hi = sampling.get("dynatemp_min"), sampling.get("dynatemp_max")
         if _number(lo) and _number(hi) and float(lo) != float(hi):
-            keys += f" dyna_lo={float(lo)!r} dyna_hi={float(hi)!r}"
+            keys += f" {prefix}dyna_lo={float(lo)!r} {prefix}dyna_hi={float(hi)!r}"
             ex = sampling.get("dynatemp_exponent")
             if _number(ex) and float(ex) > 0.0:
-                keys += f" dyna_exp={float(ex)!r}"
+                keys += f" {prefix}dyna_exp={float(ex)!r}"
         sf = sampling.get("smoothing_factor")
         if _number(sf) and float(sf) > 0.0:
-            keys += f" sm_f={float(sf)!r}"
+            keys += f" {prefix}sm_f={float(sf)!r}"
             sc = sampling.get("smoothing_curve")
             if _number(sc):
-                keys += f" sm_c={float(sc)!r}"
+                keys += f" {prefix}sm_c={float(sc)!r}"
+        return keys
+
+    @staticmethod
+    def sampling_keys(sampling: dict) -> str:
+        """The GEN line's sampling keys, each value as sent (the handler refused what is out of range,
+        config.checked_sampling); a field left out is not sent.  A temperature of 0 is greedy, as an absent one;
+        penalties that change nothing (repetition 1, frequency and presence 0) are not sent."""
+        keys = ProcessEngine._sampler_field_keys(sampling, prefix="")
+        ps = sampling.get(PHASE_SAMPLING_KEY)
+        if isinstance(ps, dict) and ps.get("think_end_id") is not None:
+            keys += f" think_end_id={int(ps['think_end_id'])} phase={int(ps.get('phase', 1))}"
+            ans = ps.get("answer")
+            if isinstance(ans, dict):
+                keys += ProcessEngine._sampler_field_keys(ans, prefix="ans_")
         # relaxed_drafting: this request's --relaxed-drafting threshold, 0 or false for exact sampling
         rd = sampling.get("relaxed_drafting")
         if rd is False:

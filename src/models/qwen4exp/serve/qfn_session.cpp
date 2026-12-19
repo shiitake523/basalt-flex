@@ -333,6 +333,13 @@ Result QfnSession::set_logit_bias(const float* bias) {
     return {};
 }
 
+Result QfnSession::reserve_wide_sampler() {
+    std::string err;
+    if (!e_.ver.reserve_wide_sampler(err) || (e_.pipe_on && !e_.ver_b.reserve_wide_sampler(err)))
+        return {Status::Error, err};
+    return {};
+}
+
 // ---- the cells and the running state
 
 Result QfnSession::kv_back(int64_t positions) { return e_.slot_kv_back(b_, positions); }

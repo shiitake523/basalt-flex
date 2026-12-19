@@ -146,7 +146,7 @@ public:
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
                                                     (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
                                               : std::string();
-        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
+        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0 phase_sampling=1%s engine=" BASALT_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
     }
     bool prompt_window_ready() {
@@ -1309,7 +1309,14 @@ private:
         return r.ok();
     }
     Flow set_sampling() override {
-        hist_n = req_sp.penalty_last_n;
+        hist_n = req_phase.active_penalty_last_n();
+        if (req_phase.needs_wide_sampler((int) runtime_.n_vocab)) {
+            const basalt::model::Result wr = rt_.session().reserve_wide_sampler();
+            if (!wr.ok()) {
+                std::printf("ERR %s\n", wr.message.c_str());
+                return Flow::next;
+            }
+        }
         const basalt::model::Result r = rt_.session().set_logit_bias(req_bias_present ? req_bias.data() : nullptr);
         if (!r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());

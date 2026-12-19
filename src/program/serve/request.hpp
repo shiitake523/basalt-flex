@@ -41,6 +41,12 @@ protected:
     float req_dyna_exp{};
     float req_smooth_factor{};
     float req_smooth_curve{};
+    // P8-3: phase-aware sampling (disabled when req_think_end_id < 0)
+    int32_t req_think_end_id{-1};
+    int req_phase_start{1};
+    bool req_ans_given{};
+    RawSamplingFields req_ans{};
+    PhaseSamplingState req_phase{};
     std::string req_bias_text{};   // logit_bias=id:value,...: added to the verifier's logits (see ver.set_logit_bias)
     bool req_bias_present{};
     int64_t req_gprompt{};

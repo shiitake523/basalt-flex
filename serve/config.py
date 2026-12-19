@@ -432,13 +432,45 @@ MORE_SAMPLERS = {
 }
 
 
+# Phase-aware sampling overrides (P8-3): any SAMPLING_KEYS field except request-wide seed.
+PHASE_SAMPLING_KEYS = ("thinking_sampling", "answer_sampling")
+PHASE_SAMPLING_OVERRIDE_KEYS = {k: v for k, v in SAMPLING_KEYS.items() if k != "seed"}
+
+
 def more_samplers_on(req: dict) -> list[str]:
     """The MORE_SAMPLERS names the request (or a defaults dict) switches on, in MORE_SAMPLERS order; [] when none."""
-    on = [k for k, ok in MORE_SAMPLERS.items() if ok is not None and ok(req.get(k))]
-    lo, hi = req.get("dynatemp_min"), req.get("dynatemp_max")
-    if _num(lo) and _num(hi) and float(lo) != float(hi) and "dynatemp_min" not in on:
-        on.insert(list(MORE_SAMPLERS).index("dynatemp_min"), "dynatemp_min")
+    sources = [req]
+    for pk in PHASE_SAMPLING_KEYS:
+        ov = req.get(pk)
+        if isinstance(ov, dict):
+            sources.append(ov)
+    on: list[str] = []
+    for src in sources:
+        for k, ok in MORE_SAMPLERS.items():
+            if ok is not None and ok(src.get(k)) and k not in on:
+                on.append(k)
+        lo, hi = src.get("dynatemp_min"), src.get("dynatemp_max")
+        if _num(lo) and _num(hi) and float(lo) != float(hi) and "dynatemp_min" not in on:
+            on.append("dynatemp_min")
+    order = list(MORE_SAMPLERS)
+    on.sort(key=lambda k: order.index(k))
     return on
+
+
+def checked_phase_override(name: str, obj) -> None:
+    """Validate a thinking_sampling or answer_sampling override dict against PHASE_SAMPLING_OVERRIDE_KEYS."""
+    if obj is None:
+        return
+    if not isinstance(obj, dict):
+        raise ValueError(f"{name}: expected an object, not {type(obj).__name__}")
+    for key, value in obj.items():
+        if key not in PHASE_SAMPLING_OVERRIDE_KEYS:
+            raise ValueError(f"{name}.{key}: unknown sampling parameter")
+        if value is None:
+            continue
+        _, ok, expected = PHASE_SAMPLING_OVERRIDE_KEYS[key]
+        if not ok(value):
+            raise ValueError(f"{name}.{key}: expected {expected}, not {value!r}")
 
 
 def checked_sampling(req: dict) -> None:
@@ -472,6 +504,8 @@ def checked_sampling(req: dict) -> None:
     if _num(req.get("rep_pen_slope")) and float(req["rep_pen_slope"]) not in (0.0, 1.0):
         print("[server] warning: rep_pen_slope is ignored (the engine's repetition penalty has no slope)",
               flush=True)
+    for pk in PHASE_SAMPLING_KEYS:
+        checked_phase_override(pk, req.get(pk))
 
 
 def sampling_defaults_from_config(cfg: dict) -> dict:

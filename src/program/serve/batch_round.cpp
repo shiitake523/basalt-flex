@@ -209,6 +209,8 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     int a = 0;
     if (w.tree_acc >= 0) a = w.tree_acc;
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+    // P8-3: truncate uncommitted draft rows past </think> BEFORE grammar scanning and commit.
+    int phase_discarded = sl.phase.clip_before_grammar(out_.data(), 0, a);
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
     if (sl.guard != nullptr && sl.guard->on()) {
@@ -258,11 +260,12 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
             // If the masked pick equals the next already-verified linear draft token, rows miss+1.. ran on the exact
             // same prefix, KV state, penalty history, and RNG counter; keep accepting and scanning them in this pass.
             const bool y_eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-            if (!cont_ok || miss + 1 >= T || win_[(size_t) miss + 1] != y || y_eos || sl.stop ||
+            if (!cont_ok || sl.phase.is_boundary_token(y) || miss + 1 >= T || win_[(size_t) miss + 1] != y || y_eos || sl.stop ||
                 sl.produced + (miss + 1) >= sl.max_new || sl.p + (miss + 1) + 2 > ctx)
                 break;
             a = miss + 1;
             while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+            phase_discarded += sl.phase.clip_before_grammar(out_.data(), miss + 1, a);
             emit_a = a;
             scan_from = miss + 1;
         }
@@ -294,6 +297,13 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     }
     if (grammar_dead && fin == nullptr) fin = "error";
     const int emitted = (int) (sl.produced - sent0);
+    if (emitted > 0 && sl.phase.commit_window(out_.data(), 0, emitted - 1, sent0, phase_discarded)) {
+        slot_sampling[(size_t) b] = sl.phase.active();
+        sl.pen_n = sl.phase.active_penalty_last_n();
+        basalt::log::info("basalt serve",
+                          "phase sampling switched thinking -> answer on slot %d at token %lld (think_end_id=%d, discarded_drafts=%d)",
+                          b, (long long) sl.phase.switch_token_index, (int) sl.phase.think_end_id, phase_discarded);
+    }
     w.kept = emitted;
     if (w.kept == 0) {
         // Grammar dead-ended on row 0: commit row 0 (the previously emitted token) without emitting the forbidden pick.
