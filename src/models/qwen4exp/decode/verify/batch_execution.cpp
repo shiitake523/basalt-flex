@@ -144,21 +144,25 @@ bool Verifier::dm_stage_places(std::string& err) {
     DecMoe* d = dm_;
     if (d == nullptr || d->stage_src == nullptr) return true;
     const uint64_t gen = warm_src_->places_generation();
-    if (gen == d->stage_gen) return true;
+    if (!d->stage_dirty && gen == d->stage_gen) return true;
     const ModelGeometry& g = *g_;
     const int64_t LE = g.n_layers * g.n_expert;
-    bool changed = false;
+    bool changed = d->stage_dirty;
     for (int64_t i = 0; i < LE; ++i) {
         const unsigned long long p = (unsigned long long) warm_src_->device_alias(i / g.n_expert, i % g.n_expert);
         const unsigned long long v = (p & 15ull) == 0 ? p : 0ull;
         changed = changed || d->stage_host[i] != v;
         d->stage_host[i] = v;
     }
-    d->stage_gen = gen;
-    if (changed && cudaMemcpyAsync(d->stage_src, d->stage_host, (size_t) LE * 8, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-        err = std::string("verify: the staged share's addresses: ") + cudaGetErrorString(cudaGetLastError());
+    const auto copy = changed ? cudaMemcpyAsync(d->stage_src, d->stage_host, (size_t) LE * 8, cudaMemcpyHostToDevice, cs_)
+                              : cudaSuccess;
+    if (copy != cudaSuccess) {
+        d->stage_dirty = true;
+        err = std::string("verify: the staged share's addresses: ") + cudaGetErrorString(copy);
         return false;
     }
+    d->stage_gen = gen;
+    d->stage_dirty = false;
     return true;
 }
 

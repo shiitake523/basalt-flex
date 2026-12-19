@@ -15,6 +15,7 @@ from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineSta
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.engine.process import PHASE_SAMPLING_KEY
+from serve.engine.ram_grow import ordinary
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
 from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, ends_in_a_quote, forced_call,
@@ -595,6 +596,13 @@ class Service:
 
     def vram(self, reserve_mib: int | None, evict: str | None = None, margin_mib: int | None = None,
              ram_budget_mib: int | None = None, engine_id: str | None = None, homes_only: bool = False) -> dict:
+        with ordinary(self.engine) as admitted:
+            if not admitted:
+                return {"status": "busy"}
+            return self._resize_vram(reserve_mib, evict, margin_mib, ram_budget_mib, engine_id, homes_only)
+
+    def _resize_vram(self, reserve_mib: int | None, evict: str | None = None, margin_mib: int | None = None,
+             ram_budget_mib: int | None = None, engine_id: str | None = None, homes_only: bool = False) -> dict:
         """POST /v1/vram: keep `reserve_mib` of VRAM free (None: the starting reserve). Applied now when no request
         runs; otherwise queued ({"status": "pending"}), replacing an earlier queued one, and applied when the running
         requests have finished: requests arriving meanwhile wait, so a steady load cannot hold it off. Needs
@@ -804,6 +812,14 @@ class Service:
 
     def ram(self, budget_mib: int | None, if_idle: bool = False, mid_decode: bool = False, step_mib: int = 0,
             engine_id: str | None = None, *, reclaim_cache_mib: int = 0) -> dict:
+        with ordinary(self.engine, urgent=mid_decode) as admitted:
+            if not admitted:
+                return {"status": "busy"}
+            return self._resize_ram(budget_mib, if_idle, mid_decode, step_mib, engine_id,
+                                    reclaim_cache_mib=reclaim_cache_mib)
+
+    def _resize_ram(self, budget_mib: int | None, if_idle: bool = False, mid_decode: bool = False, step_mib: int = 0,
+            engine_id: str | None = None, *, reclaim_cache_mib: int = 0) -> dict:
         """POST /v1/ram: grow or shrink the RAM tier of the experts to `budget_mib` (None: no change, the engine's
         figures now). Between requests only, the KV cache and the conversations untouched. Applied now when no request
         runs; otherwise queued as a VRAM resize is (the running requests finish, new ones wait), or with `if_idle`
@@ -991,11 +1007,20 @@ class Service:
         info = getattr(self.engine, "info", {}) or {}
         figures = {k: v for k, v in info.items() if k.startswith(("ram_", "dxgi_"))}
         with self.ram_cv:
-            return {"elastic": bool(info.get("ram_elastic")), "mid_decode": bool(info.get("ram_mid")),
+            ledger = getattr(self.engine, "grow_ledger", None)
+            grow = ledger.state(self.engine) if ledger else {"mid_decode_grow": False}
+            return {**grow, "elastic": bool(info.get("ram_elastic")), "mid_decode": bool(info.get("ram_mid")),
                     "cache_reclaim": bool(info.get("ram_cache_reclaim")),
                     "engine_id": self.engine_id() if self.loaded() else None, **figures, "last": info.get("ram"),
                     "pending": dict(self.ram_queued) if self.ram_queued is not None else None,
-                    "applied": dict(self.ram_applied) if self.ram_applied else None, "error": self.ram_error}
+                    "applied": dict(self.ram_applied) if self.ram_applied else None, "error": self.ram_error,
+                    # P8-1: the last RAM_FREE lines (deferred frees ended), applied or dropped, this process's only
+                    "free_notes": [dict(x) for x in (getattr(self.engine, "ram_free_notes", None) or [])[-8:]],
+                    # P8-1: replies read from a process no longer running (after a restart), dropped
+                    "stale_replies": int(getattr(self.engine, "ram_stale_replies", 0) or 0),
+                    # P8-1: the memory commands sent to this process (RAM, RAM_MID, VRAM, ...) with their send times
+                    "commands": [dict(x) for x in (getattr(self.engine, "ram_commands", None) or [])[-16:]],
+                    "commands_sent": int(getattr(self.engine, "ram_commands_sent", 0) or 0)}
 
     def trace(self) -> dict:
         """POST /v1/trace: a flight recorder dump of the running engine (--trace-ring), also while a request
@@ -1022,6 +1047,12 @@ class Service:
 
     def expert(self, expert_count: int, expert_norm: str | None = None) -> dict:
         """POST /v1/expert: idle-only switch of active routed expert count (4/6/8/12/16) and norm."""
+        with ordinary(self.engine) as admitted:
+            if not admitted:
+                raise ModelBusy("cannot switch expert count while a RAM growth is in progress")
+            return self._switch_expert(expert_count, expert_norm)
+
+    def _switch_expert(self, expert_count: int, expert_norm: str | None = None) -> dict:
         if isinstance(expert_count, bool) or not isinstance(expert_count, int) or expert_count not in ALLOWED_EXPERT_COUNTS:
             raise ValueError(f"expert_count: expected one of {list(ALLOWED_EXPERT_COUNTS)}, not {expert_count!r}")
         if expert_norm is not None and (not isinstance(expert_norm, str) or expert_norm not in ALLOWED_EXPERT_NORMS):
@@ -2785,8 +2816,11 @@ class Service:
         no template, no thinking, no tool parsing; what the model writes is what the client gets.  Yields
         ("piece", str) per decoded piece, ("ping", None) as heartbeat, ("done", {...}) last (finish,
         completion_tokens, prompt_tokens, reused, timings).  `text` may be a PromptText (the engine tokenizes)
-        or a list of ids.  The server's sampling defaults fill the fields the request leaves out, as on the chat path."""
+        or a list of ids.  The server's sampling defaults fill the fields the request leaves out, as on the chat path.
+        With logprobs asked (LOGPROBS_KEY in `sampling`), ("logprobs", {"id", "entry", "top_ids"}) comes ahead of
+        each reply token's piece (none for the end token)."""
         sampling = self.with_defaults(sampling)
+        lp_on = (sampling or {}).get(LOGPROBS_KEY) is not None
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
         rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
@@ -2896,6 +2930,9 @@ class Service:
                                     break
                                 n += 1
                                 seg.append(t)
+                                if lp_on and getattr(t, "lp", None) is not None:
+                                    yield "logprobs", {"id": int(t), "entry": logprob_entry(self.tok, t),
+                                                       "top_ids": [[int(i), v] for i, v in t.lp[1]]}
                                 piece = detok.push(t)
                                 if stops is not None:
                                     piece = stops.push(piece)

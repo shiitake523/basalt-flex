@@ -112,6 +112,8 @@ public:
     bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
+    /// What the last take's stream sync returned (P8-1 D-2: read by the DFlash2 growth's boundary only).
+    cudaError_t take_status() const { return take_status_; }
     /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
     /// from anchor[i] at pos[i] takes rows [i * block, +block) of its pass's projections, its own rings in the attention.
     /// Every pass's drafts land in their own part of pinned memory, read by `take_batch` once `s` has run: the host
@@ -206,6 +208,7 @@ private:
     float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
     float* h_conf_ = nullptr;
+    cudaError_t take_status_ = cudaSuccess;
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
     bool batch_synced_ = true;

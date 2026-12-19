@@ -51,6 +51,7 @@ public:
     uint64_t prompt_room_wanted(int64_t tokens) override;
     void kv_room_take() override;
     int64_t kv_ceiling() override;
+    std::string ram_free_note(bool& waiting) override;
     size_t running_bytes() const override;
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;
@@ -77,6 +78,19 @@ public:
                                           std::string& reply) override;
     basalt::model::Result set_ram_budget(const basalt::model::RamChange& c, std::string& reply) override;
     basalt::model::Result set_expert_config(const basalt::model::ExpertChange& c, std::string& reply) override;
+    bool decode_grow_enabled() const override { return e_.decode_grow_any(); }
+    bool decode_grow_spec() const override { return e_.decode_grow_spec_enabled(); }
+    bool decode_grow_settled() override { return e_.decode_grow_settled(); }
+    int decode_grow_taken_diag() const override { return e_.spec_taken_ ? 1 : 0; }
+    bool decode_grow(uint64_t width, const basalt::core::GrowCommit& commit, std::string& reply) override {
+        return e_.decode_grow(width, commit, reply);
+    }
+    void decode_grow_diag(const char* when) override { e_.decode_grow_diag(when); }
+    int decode_grow_bg_mode() const override { return e_.decode_grow_bg_mode(); }
+    int decode_grow_bg(uint64_t ticket, uint64_t width, const basalt::core::GrowCommit& commit, std::string& reply,
+                       bool cancel, bool safe) override {
+        return e_.decode_grow_bg(ticket, width, commit, reply, cancel, safe);
+    }
     ExpertCounts expert_counts() const override;
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;

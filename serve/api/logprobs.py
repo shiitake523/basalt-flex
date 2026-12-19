@@ -28,6 +28,34 @@ def checked(req: dict) -> int | None:
     return (top or 0) if on else None
 
 
+def checked_completions(req: dict) -> int | None:
+    """OpenAI's legacy `logprobs` of /v1/completions: the count of alternatives per token (0..20), or None (absent
+    or null) for none; ValueError if bad.  The prompt's own logprobs (with `echo`) are not computed."""
+    k = req.get("logprobs")
+    if k is None:
+        return None
+    if isinstance(k, bool) or not isinstance(k, int) or not 0 <= k <= MAX_TOP:
+        raise ValueError(f"logprobs: an integer from 0 to {MAX_TOP} (the alternatives per token), or null")
+    if req.get("echo"):
+        raise ValueError("logprobs with echo: the prompt's logprobs are not computed")
+    return k
+
+
+def completions_part(items: list) -> dict:
+    """The legacy `logprobs` object of a completion choice for run_raw's items: OpenAI's `tokens`,
+    `token_logprobs` and `top_logprobs` (text -> logprob), and Basalt's `token_ids` and `top_ids` ([[id, logprob],
+    ...] per token: the alternatives by id, which texts alone cannot tell apart).  No `text_offset`."""
+    out = {"tokens": [], "token_logprobs": [], "top_logprobs": [], "token_ids": [], "top_ids": []}
+    for it in items:
+        e = it["entry"]
+        out["tokens"].append(e["token"])
+        out["token_logprobs"].append(e["logprob"])
+        out["top_logprobs"].append({a["token"]: a["logprob"] for a in e["top_logprobs"]})
+        out["token_ids"].append(it["id"])
+        out["top_ids"].append(it["top_ids"])
+    return out
+
+
 def engine_key(top: int | None) -> str:
     """The engine protocol's ` logprobs=K`, or nothing."""
     return f" logprobs={int(top)}" if isinstance(top, int) and not isinstance(top, bool) and top >= 0 else ""

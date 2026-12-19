@@ -6,6 +6,7 @@
 #include "prompt_parts.hpp"
 #include "prompt_window.hpp"
 #include "decode_loop.hpp"
+#include "hostreg_bench.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device.hpp"
@@ -25,6 +26,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <sstream>
@@ -134,6 +136,10 @@ public:
         std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                     sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1" : "");
         kv_ceiling_note();
+        // P8-1 A/B gate micro-benchmark (test only): nothing unless --exp hostreg_bench=1 and its directory are given.
+        if (const char* dir = std::getenv("BASALT_HOSTREG_BENCH_DIR");
+            hostreg_bench::requested(basalt::core::exp_flag("hostreg_bench", 0), dir) && !o.gpus.cards.empty())
+            (void) hostreg_bench::start(o.gpus.cards[0].device, model_file.path(), model_file.file_bytes(), dir);
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
         return 0;
@@ -580,6 +586,17 @@ public:
             }
         }
         return false;
+    }
+    // P8-1: the end of deferred RAM frees as a RAM_FREE line, between windows and between requests (the free worker
+    // never writes: every line comes from the main thread)
+    bool ram_free_note() override {
+        bool waiting = false;
+        const std::string l = sessions_[0]->ram_free_note(waiting);
+        if (!l.empty()) {
+            std::printf("%s\n", l.c_str());
+            std::fflush(stdout);
+        }
+        return waiting;
     }
     // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
     int64_t kv_ceiling_sent_ = -1;

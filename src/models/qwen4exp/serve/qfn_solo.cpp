@@ -276,6 +276,21 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
     solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
+    // P8-1 D-1/D-2: the read-back counts only when take's sync and the stream after it went idle without an error (the
+    // commit graph's own stream is waited for at the boundary: decode_grow_settled).  With the capability on, an error
+    // there is the device's, never "not yet": the growth's fault path retires the process.  NotReady (work queued on
+    // the stream after take) only leaves the read-back unproven.  Capability off: as before, nothing is acted on.
+    {
+        const cudaError_t ts = dflash2.take_status();
+        const cudaError_t q = cudaStreamQuery(s);
+        spec_taken_ = ts == cudaSuccess && q == cudaSuccess;
+        if (decode_grow_spec_enabled()) {
+            if (basalt::core::exp_flag("ram_grow_diag", 0) == 1 && !spec_taken_)
+                basalt::log::raw("RAM_GROW_TAKE sync=%d query=%d\n", (int) ts, (int) q);
+            grow_fault_.require(ts == cudaSuccess, "spec_take", (int) ts);
+            grow_fault_.require(q == cudaSuccess || q == cudaErrorNotReady, "spec_take_stream", (int) q);
+        }
+    }
     bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     return {};
 }

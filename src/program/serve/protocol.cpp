@@ -375,7 +375,18 @@ int Runtime::init_protocol() {
         };
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
+            grow_.on_control(l);
             if (l == "STOP") { stop_req.store(true); continue; }
+            if (l.rfind("RAM_MID_GROW ", 0) == 0) {
+                GrowAsk a;
+                a.received = basalt::core::grow_time_ns();
+                const bool valid = parse_grow(std::string_view(l).substr(13), a);
+                const bool accepted = valid && grow_.latch(a);
+                std::lock_guard<std::mutex> lk(in_mu);
+                in_lines.push_back(accepted ? "RAM_MID_GROW" : "GROW_REFUSED " + std::to_string(a.ticket));
+                in_cv.notify_one();
+                continue;
+            }
             if (l.rfind("RAM_MID", 0) == 0 && (l.size() == 7 || l[7] == ' ')) {
                 // never touches expert memory and writes nothing: the newest ask is latched for the command thread,
                 // which applies it at the next decode window end or, idle, at once (the marker line wakes it there;
@@ -383,6 +394,7 @@ int Runtime::init_protocol() {
                 RamMidAsk ask;
                 std::string why;
                 if (parse_ram_mid(l, ask, why)) {
+                    grow_.cancel();
                     ask.at = std::chrono::steady_clock::now();
                     ram_mid_.latch(ask);
                 } else {
@@ -434,6 +446,7 @@ int Runtime::init_protocol() {
             in_lines.push_back(l);
             in_cv.notify_one();
         }
+        grow_.cancel();
         stdin_lost.store(true);
         stop_req.store(true);
         std::lock_guard<std::mutex> lk(in_mu);

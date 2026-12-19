@@ -1,5 +1,6 @@
 // src/models/qwen4exp/decode/expert_dispatch.cpp - the pool's side of a layer: which routed experts go where.
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/grow_diag.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -257,6 +258,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return;
         }
     }
+    // P8-1 diagnostics (--exp ram_grow_diag=1 only): the final tier of each routed entry and, for the experts a
+    // diagnosed growth placed, whether the address served lies in its region
+    if (auto& gd = basalt::core::grow_diag(); gd.on) gd.count(d.layers, ids, kind, n, d.src);
     // the GPU's copy_rows_from_mapped zeroes the rows it computed itself
     const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap);
     bool any_cpu = false;

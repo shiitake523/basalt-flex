@@ -945,7 +945,7 @@ endif()
 # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
 # ---- tiers: the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card) ----
-add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp)
+add_library(tiers STATIC src/core/expert_source.cpp src/core/ram_grow_bg.cpp src/core/ram_grow_bg_driver.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
@@ -1087,6 +1087,49 @@ if(BUILD_TESTING)
   basalt_embed_manifest(file_expert_repin_test)
   basalt_gpu_test(NAME file_expert_repin_test COMMAND file_expert_repin_test)
   set_tests_properties(file_expert_repin_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  add_executable(ram_grow_plan_test tests/core/ram_grow_plan_test.cpp)
+  target_include_directories(ram_grow_plan_test PRIVATE src)
+  target_link_libraries(ram_grow_plan_test PRIVATE model_qwen4exp)
+  basalt_embed_manifest(ram_grow_plan_test)
+  basalt_cpu_test(NAME ram_grow_plan_test COMMAND ram_grow_plan_test)
+  foreach(fault sync post read_exc)
+    basalt_cpu_test(NAME ram_grow_retire_${fault} COMMAND ${CMAKE_COMMAND}
+      -DPROGRAM=$<TARGET_FILE:ram_grow_plan_test> -DFAULT=${fault}
+      -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/ram_grow_retire.cmake)
+  endforeach()
+
+  # P8-1 B-1: the background growth's parts (no CUDA call is reached)
+  add_executable(ram_grow_bg_test tests/core/ram_grow_bg_test.cpp)
+  target_include_directories(ram_grow_bg_test PRIVATE src)
+  target_link_libraries(ram_grow_bg_test PRIVATE model_qwen4exp)
+  basalt_embed_manifest(ram_grow_bg_test)
+  basalt_cpu_test(NAME ram_grow_bg_test COMMAND ram_grow_bg_test)
+  basalt_cpu_test(NAME ram_grow_bg_retire_read_exc COMMAND ${CMAKE_COMMAND}
+    -DPROGRAM=$<TARGET_FILE:ram_grow_bg_test> -DFAULT=bg_read_exc
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/ram_grow_retire.cmake)
+basalt_cpu_test(NAME ram_grow_bg_retire_fatal_register COMMAND ${CMAKE_COMMAND}
+    -DPROGRAM=$<TARGET_FILE:ram_grow_bg_test> -DFAULT=bg_fatal_register
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/ram_grow_retire.cmake)
+basalt_cpu_test(NAME ram_grow_bg_retire_fatal_alias COMMAND ${CMAKE_COMMAND}
+    -DPROGRAM=$<TARGET_FILE:ram_grow_bg_test> -DFAULT=bg_fatal_alias
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/ram_grow_retire.cmake)
+basalt_cpu_test(NAME ram_grow_bg_retire_release_fail COMMAND ${CMAKE_COMMAND}
+    -DPROGRAM=$<TARGET_FILE:ram_grow_bg_test> -DFAULT=bg_release_fail
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/ram_grow_retire.cmake)
+basalt_cpu_test(NAME ram_grow_bg_retire_shutdown_fatal COMMAND ${CMAKE_COMMAND}
+    -DPROGRAM=$<TARGET_FILE:ram_grow_bg_test> -DFAULT=bg_shutdown_fatal
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/ram_grow_retire.cmake)
+basalt_cpu_test(NAME ram_grow_bg_retire_ledger_broken COMMAND ${CMAKE_COMMAND}
+    -DPROGRAM=$<TARGET_FILE:ram_grow_bg_test> -DFAULT=bg_ledger_broken
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/ram_grow_retire.cmake)
+# P8-1 C-4: mode B's boundary registration and alias failures retire the process too
+basalt_cpu_test(NAME ram_grow_bg_retire_fatal_register_b COMMAND ${CMAKE_COMMAND}
+    -DPROGRAM=$<TARGET_FILE:ram_grow_bg_test> -DFAULT=bg_fatal_register_b
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/ram_grow_retire.cmake)
+basalt_cpu_test(NAME ram_grow_bg_retire_fatal_alias_b COMMAND ${CMAKE_COMMAND}
+    -DPROGRAM=$<TARGET_FILE:ram_grow_bg_test> -DFAULT=bg_fatal_alias_b
+    -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/core/ram_grow_retire.cmake)
+
   add_executable(file_expert_ram_dynamic_test tests/core/file_expert_ram_dynamic_test.cpp)
   target_link_libraries(file_expert_ram_dynamic_test PRIVATE model_qwen4exp_engine)
   basalt_embed_manifest(file_expert_ram_dynamic_test)
@@ -1116,6 +1159,7 @@ add_library(serve_shared STATIC src/program/serve/commands.cpp
             src/program/serve/request_restore.cpp
             src/program/serve/prompt_handles.cpp
             src/program/serve/session_engine.cpp
+            src/program/serve/hostreg_bench.cpp
             src/program/cli/tokens.cpp
             src/program/cli/help.cpp)
 target_include_directories(serve_shared PUBLIC include PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -2179,6 +2223,18 @@ basalt_embed_manifest(console_stats_test)
 basalt_cpu_test(NAME console_stats_test COMMAND console_stats_test)
 set_tests_properties(console_stats_test PROPERTIES TIMEOUT 60)
 # the decode-gap warning: cause picker, counters, limiter and XGAP line (CPU only)
+add_executable(ram_mid_grow_test tests/program/ram_mid_grow_test.cpp)
+target_include_directories(ram_mid_grow_test PRIVATE src/program/serve include)
+target_link_libraries(ram_mid_grow_test PRIVATE warnings)
+basalt_embed_manifest(ram_mid_grow_test)
+basalt_cpu_test(NAME ram_mid_grow_test COMMAND ram_mid_grow_test)
+# P8-1 A/B gate micro-benchmark: its command format, state machine and off-by-default gate (CPU only)
+add_executable(hostreg_bench_test tests/program/hostreg_bench_test.cpp)
+target_include_directories(hostreg_bench_test PRIVATE src/program/serve include)
+target_link_libraries(hostreg_bench_test PRIVATE warnings)
+basalt_embed_manifest(hostreg_bench_test)
+basalt_cpu_test(NAME hostreg_bench_test COMMAND hostreg_bench_test)
+
 add_executable(ram_mid_test tests/program/ram_mid_test.cpp)
 target_include_directories(ram_mid_test PRIVATE src/program/serve include)
 target_link_libraries(ram_mid_test PRIVATE warnings)

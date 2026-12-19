@@ -203,6 +203,7 @@ void Runtime::trace_on_gap(const WindowRecord& rec) {
 
 void Runtime::stats_tick(bool force) {
     gaps_flush();   // after every solo window and every batch round, never inside one
+    ram_free_note();   // P8-1: deferred RAM frees that ended meanwhile (two counters read when none did)
     if (!stats.due(Clock::now(), force)) return;
     std::string out = stats.slot_lines();
     int64_t total = 0;
@@ -251,7 +252,11 @@ Flow Runtime::dispatch() {
             const BusyScope busy_scope("batch window");
             const BusyClock busy(busy_s, busy_on, busy_from);
             const size_t active = (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
-            if (!next_batch_window()) return Flow::error;
+            if (!next_batch_window()) {
+                // A failed decode (including the stage table transfer) cannot prove DMA completion.
+                if (bs.size() == 1 && slot_session(0).decode_grow_enabled()) basalt::core::GrowFault{}.retire();
+                return Flow::error;
+            }
             // a slot that ended its request has its last figures out with its BDONE
             stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
             if (!batch_on()) stats_peer_slots();
@@ -260,19 +265,23 @@ Flow Runtime::dispatch() {
         if (!drain_split_pipeline()) return Flow::error;
     } else {
         if (ram_mid_.pending()) apply_pending_ram_mid(false);   // asked while a request ran (or slots decoded): now
+        if (grow_.pending()) apply_grow(-1, false);
         if (trace_state_.load() != 0) trace_reply(true);   // a TRACE taken while slots decoded, its dump not
                                                            // finished then: idle now, so wait for it here
         round_end_ = {};   // idle: the gap from here to a later first round is not command work
         kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
+        bool free_wait = ram_free_note();   // P8-1: deferred RAM frees in flight are told when they end
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
         // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
         // waits
         bool got = false, parking = true;
         std::string pe;
         while (!got && (disk.enabled() || parking)) {
-            const int r = next_line_within(line, 1000);
+            const int r = next_line_within(line, free_wait ? kFreeNoteMs : 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
+            free_wait = ram_free_note();
+            if (!got && free_wait) continue;   // the end of the frees first; the idle work after
             while (!got && !(got = try_next_line(line)) && disk.enabled()) {
                 const BusyScope busy_scope("spill to disk");
                 if (spill_to_disk(false, 1) == 0) break;
@@ -284,6 +293,14 @@ Flow Runtime::dispatch() {
             }
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
             if (!parking) break;
+        }
+        // P8-1: while deferred frees are in flight, the wait for a line looks every kFreeNoteMs, so their end is
+        // told (RAM_FREE) without a later command; once none is, the wait is the plain one
+        while (!got && free_wait) {
+            const int r = next_line_within(line, kFreeNoteMs);
+            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            got = r == 1;
+            free_wait = ram_free_note();
         }
         if (!got && !next_line(line)) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
@@ -319,6 +336,16 @@ Flow Runtime::dispatch() {
         stats_tick(true);   // the cards' expert slots moved
         return Flow::next;
     }
+    if (line == "RAM_MID_GROW") {
+        if (!batch_on() && grow_.pending()) apply_grow(-1, false);
+        return Flow::next;
+    }
+    if (line.rfind("GROW_REFUSED ", 0) == 0) {
+        std::printf("RAM_MID_GROW status=refused id=%llu reason=invalid_or_busy\n",
+                    std::strtoull(line.c_str() + 13, nullptr, 10));
+        std::fflush(stdout);
+        return Flow::next;
+    }
     if (line == "RAM_MID") {   // the reader's marker: an ask latched (applied here when idle; batch slots: later)
         if (!batch_on() && ram_mid_.pending()) apply_pending_ram_mid(false);
         return Flow::next;
@@ -343,8 +370,16 @@ Flow Runtime::dispatch() {
         std::string eerr;
         if (batch_on()) eerr = "busy";
         else {
-            const BusyScope busy_scope("expert");
-            expert_command(line, eerr);
+            if (grow_.pending()) {
+                grow_.cancel();
+                apply_grow(-1, false);
+            }
+            if (grow_.pending()) {
+                eerr = "busy";
+            } else {
+                const BusyScope busy_scope("expert");
+                expert_command(line, eerr);
+            }
         }
         if (!eerr.empty()) {
             for (char& c : eerr)
@@ -427,6 +462,8 @@ Flow Runtime::dispatch() {
             return Flow::next;
         }
         admit_slot = (int) b;
+        ++request_epoch_;
+        grow_text_ = !bimg;
         admit_max_new = mn;
         std::string rest(e2);
         const size_t more = rest.find(" more=1");

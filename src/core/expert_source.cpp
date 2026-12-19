@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/grow_diag.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -193,19 +194,25 @@ constexpr uint64_t kDynAlign = 2ull << 20;   // the P7-N2-3A choice: 2 MiB-align
 void* real_alloc(uint64_t bytes) { return basalt::platform::alloc_aligned((size_t) bytes, (size_t) kDynAlign); }
 bool real_free(void* p) { basalt::platform::free_aligned(p); return true; }
 bool real_register(void* p, uint64_t bytes) {
-    const bool ok = cudaHostRegister(p, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess;
+    const auto status = cudaHostRegister(p, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+    const bool ok = status == cudaSuccess;
+    if (!ok) basalt::log::error("RAM", "cudaHostRegister code=%d", (int) status);
     if (!ok) (void) cudaGetLastError();
     return ok;
 }
 bool real_device_pointer(void* p, const uint8_t** device) {
     void* alias = nullptr;
-    const bool ok = cudaHostGetDevicePointer(&alias, p, 0) == cudaSuccess && alias != nullptr;
+    const auto status = cudaHostGetDevicePointer(&alias, p, 0);
+    const bool ok = status == cudaSuccess && alias != nullptr;
+    if (!ok) basalt::log::error("RAM", "cudaHostGetDevicePointer code=%d", (int) status);
     if (!ok) (void) cudaGetLastError();
     *device = ok ? (const uint8_t*) alias : nullptr;
     return ok;
 }
 bool real_unregister(void* p) {
-    const bool ok = cudaHostUnregister(p) == cudaSuccess;
+    const auto status = cudaHostUnregister(p);
+    const bool ok = status == cudaSuccess;
+    if (!ok) basalt::log::error("RAM", "cudaHostUnregister code=%d", (int) status);
     if (!ok) (void) cudaGetLastError();
     return ok;
 }
@@ -278,6 +285,8 @@ DynState dyn_region_release(HomeRegion& r, double* phase_ms) {
     return r.state;
 }
 
+bool dyn_ops_real() { return &ops() == &kRealOps; }
+
 uint64_t dyn_region_held(const HomeRegion& r) {
     if (r.state == DynState::Released || r.arena == nullptr) return 0;
     return r.dynamic ? r.alloc_bytes : r.bytes;
@@ -309,6 +318,14 @@ struct FileExpertSource::FreeWorker {
     uint64_t pending = 0;
     int64_t freed = 0;
     double last_ms = 0, max_ms = 0;
+    // P8-1: monotonic counts (regions queued, frees failed, readings taken) and when the last region was queued and
+    // when the last one finished
+    int64_t queued = 0, failed_n = 0, reads = 0;
+    uint64_t last_queued_ns = 0, last_done_ns = 0;
+    static uint64_t now_ns() {
+        return (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
     std::thread th;
     FreeWorker() : th([this] { run(); }) {}
     ~FreeWorker() {
@@ -324,6 +341,8 @@ struct FileExpertSource::FreeWorker {
             std::lock_guard<std::mutex> lk(mu);
             q.push_back(r);
             pending += r.alloc_bytes;
+            ++queued;
+            last_queued_ns = now_ns();
         }
         cv.notify_one();
     }
@@ -358,7 +377,9 @@ struct FileExpertSource::FreeWorker {
                 } else {
                     r.state = detail::DynState::StrandedUnregistered;   // unregistered, still allocated: counted
                     failed.push_back(r);
+                    ++failed_n;
                 }
+                last_done_ns = now_ns();
             }
             idle_cv.notify_all();
         }
@@ -385,6 +406,16 @@ uint64_t FileExpertSource::pending_free_bytes() const {
     if (!free_worker_) return 0;
     std::lock_guard<std::mutex> lk(free_worker_->mu);
     return free_worker_->pending;
+}
+
+FreeProgress FileExpertSource::free_progress() const {
+    FreeProgress p;
+    if (!free_worker_) return p;
+    std::lock_guard<std::mutex> lk(free_worker_->mu);
+    p.done = free_worker_->freed + free_worker_->failed_n;
+    p.failed = free_worker_->failed_n;
+    p.pending = free_worker_->pending;
+    return p;
 }
 
 void FileExpertSource::collect_free_failures() {
@@ -561,6 +592,7 @@ void FileExpertSource::close() {
     complement_bytes_ = 0;
     complement_offsets_.clear();
     ++places_gen_;
+    ++layout_gen_;
     complement_pinned_ = false;
     unpinned_ = false;
     pin_units_.clear();
@@ -1014,6 +1046,7 @@ bool FileExpertSource::plan_cache_complement(
     complement_bytes_ = bytes;
     complement_offsets_ = std::move(offsets);
     ++places_gen_;
+    ++layout_gen_;
     complement_pinned_ = false;
     complement_pin_limit_ = 0;
     complement_partial_ = false;
@@ -1230,6 +1263,7 @@ void FileExpertSource::homes_commit() {
         if (i < complement_offsets_.size()) complement_offsets_[i] = off;
     homes_pending_.clear();
     ++places_gen_;
+    ++layout_gen_;
 }
 
 void FileExpertSource::homes_abort() {
@@ -1322,7 +1356,7 @@ size_t FileExpertSource::homes_release_vram() {
         complement_offsets_[i] = kNoComplement;
         ++released;
     }
-    if (released > 0) ++places_gen_;
+    if (released > 0) { ++places_gen_; ++layout_gen_; }
     return released;
 }
 
@@ -1370,6 +1404,12 @@ FileExpertSource::RamStats FileExpertSource::ram_stats(const std::function<bool(
         st.async_frees = free_worker_->freed;
         st.async_free_last_ms = free_worker_->last_ms;
         st.async_free_max_ms = free_worker_->max_ms;
+        st.free_queued = free_worker_->queued;
+        st.free_failed = free_worker_->failed_n;
+        st.free_done = free_worker_->freed + free_worker_->failed_n;
+        st.free_seq = ++free_worker_->reads;
+        st.free_last_queued_ns = free_worker_->last_queued_ns;
+        st.free_last_done_ns = free_worker_->last_done_ns;
         for (const detail::HomeRegion& r : free_worker_->failed) {   // failed, not collected yet: held all the same
             st.stranded_bytes += r.alloc_bytes;
             ++st.stranded_regions;
@@ -1551,6 +1591,7 @@ bool FileExpertSource::shrink_ram_experts(uint64_t target_bytes, const std::vect
     }
     homes_.swap(kept);
     ++places_gen_;
+    ++layout_gen_;
     // 2. give them back (the engine has synchronized the GPU and drained every reader before the command)
     for (const detail::HomeRegion& r : victims) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -1564,6 +1605,357 @@ bool FileExpertSource::shrink_ram_experts(uint64_t target_bytes, const std::vect
     out.operation = "shrink";
     out.after_bytes = elastic_resident_bytes();
     return true;
+}
+
+std::vector<FileExpertSource::Cand> FileExpertSource::growth_candidates(
+    const std::vector<float>* usage, const std::vector<int32_t>* rank,
+    const std::function<bool(int32_t, int32_t)>& on_gpu) const {
+    const bool ranked = rank != nullptr && rank->size() >= complement_offsets_.size();
+    std::vector<Cand> cands;
+    for (int64_t l = 0; l < n_layers_; ++l)
+        for (int64_t e = 0; e < n_expert_; ++e) {
+            const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
+            if (complement_offsets_[idx] != kNoComplement) continue;
+            if (on_gpu && on_gpu((int32_t) l, (int32_t) e)) continue;
+            cands.push_back({(int32_t) l, (int32_t) e, usage != nullptr && idx < usage->size() ? (*usage)[idx] : 0.0f,
+                             ranked ? (*rank)[idx] : std::numeric_limits<int32_t>::max()});
+        }
+    // the hottest experts the SSD serves first: the most used now, then the profile's rank
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.use != b.use) return a.use > b.use;
+        if (a.rank != b.rank) return a.rank < b.rank;
+        return a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert;
+    });
+    return cands;
+}
+
+namespace {
+int64_t grow_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
+// Until publish this is the sole owner. The reserved quarantine slot cannot allocate on failure.
+struct FileExpertSource::PreparedRegion {
+    FileExpertSource& source;
+    GrowStep& step;
+    detail::HomeRegion region{};
+    PreparedRegion(FileExpertSource& s, GrowStep& g) : source(s), step(g) {}
+    PreparedRegion(const PreparedRegion&) = delete;
+    PreparedRegion& operator=(const PreparedRegion&) = delete;
+    ~PreparedRegion() {
+        if (!region.arena) return;
+        const auto start = grow_ns();
+        if (region.state == detail::DynState::StrandedRegistered ||
+            detail::dyn_region_release(region, step.release_ms) != detail::DynState::Released) {
+            source.stranded_.push_back(region);
+            step.fatal = true;
+        }
+        step.cleanup_ns = grow_ns() - start;
+    }
+};
+
+bool FileExpertSource::grow_one(const std::vector<float>* usage, const std::vector<int32_t>* rank,
+                                const std::function<bool(int32_t, int32_t)>& on_gpu, GrowStep& step, std::string& err) {
+    const auto start = grow_ns();
+    const auto refuse = [&](const char* why) { err = why; return false; };
+    const auto quiet = [&] {
+        return ram_elastic_ && complement_ready_ && !unpinned_ && pin_threads_.empty() &&
+               homes_pending_.empty() && staged_.empty() && !exchange_live() && stranded_.empty() &&
+               pending_free_bytes() == 0;
+    };
+    collect_free_failures();
+    if (step.cap != (64ull << 20) && step.cap != (128ull << 20) && step.cap != (256ull << 20)) return refuse("width");
+    if (!quiet() || !on_gpu || !step.admit || !step.commit || step.added || ram_elastic_region_bytes_ < step.cap)
+        return refuse("not_ready");
+    step.gen = places_gen_;
+    const uint64_t page = platform::system_page_size();
+    const uint64_t base = std::max(homes_next_, homes_start());
+    if (!page || page > step.cap || base > UINT64_MAX - step.cap || step.gen == UINT64_MAX)
+        return refuse("bounds");
+    struct Place { size_t index; int32_t layer, expert; uint64_t offset, file, size; };
+    std::vector<Place> plan;
+    uint64_t bytes = 0;
+    for (const auto& c : growth_candidates(usage, rank, on_gpu)) {
+        const size_t l = (size_t) c.layer;
+        const uint64_t size = layer_blob_bytes_[l];
+        if (!size || size > step.cap) return refuse("blob_size");
+        const uint64_t stride = detail::cache_complement_stride(size, page);
+        if (stride > step.cap - bytes) break;
+        // open() validated each layer's contiguous file range.
+        const uint64_t at = layer_offsets_[l] + (uint64_t) c.expert * size;
+        if (at > mapped_bytes_ || size > mapped_bytes_ - at || file_off_ > UINT64_MAX - at - size)
+            return refuse("file_range");
+        plan.push_back({l * (size_t) n_expert_ + (size_t) c.expert, c.layer, c.expert, bytes, file_off_ + at, size});
+        bytes += stride;
+    }
+    if (plan.empty()) return refuse("no_experts");
+    auto expected = complement_offsets_;
+    const auto prior_spares = spare_free_;
+    for (const auto& p : plan) {
+        if (expected[p.index] != kNoComplement) return refuse("duplicate");
+        expected[p.index] = base + p.offset;
+    }
+    homes_.reserve(homes_.size() + 1);
+    stranded_.reserve(stranded_.size() + 1);
+    step.placed.clear();
+    step.placed.reserve(plan.size());
+    step.plan_ns = grow_ns() - start;
+    PreparedRegion prepared(*this, step);
+    auto& r = prepared.region;
+    if (!step.admit(GrowStep::Allocate)) return refuse("allocation_budget");
+    auto t = grow_ns();
+    const bool allocated = detail::dyn_region_create(bytes, r);
+    step.alloc_ns = grow_ns() - t;
+    if (!allocated) return refuse("allocation");
+    step.allocated = r.alloc_bytes;
+    t = grow_ns();
+    bool read_ok = true;
+    try {
+        LoadPlan reads;
+        const int file = fd_ >= 0 ? reads.file_fd(fd_) : reads.file(path_);
+        for (const Place& p : plan) {
+            LoadItem it;
+            it.file = file;
+            it.off = p.file;
+            it.bytes = p.size;
+            it.host = (uint8_t*) r.arena + p.offset;
+            it.count = 0;
+            if (auto read = detail::ops().read_for_test) {
+                if (!read(it.host, it.off, it.bytes)) { read_ok = false; break; }
+            } else reads.add(it);
+            step.read += p.size;
+        }
+        if (!detail::ops().read_for_test) {
+            Loader loader;
+            read_ok = loader.run(reads, err);
+            step.buffered = !loader.unbuffered();
+        }
+        if (read_ok && detail::ops().after_read)
+            read_ok = detail::ops().after_read((const uint8_t*) r.arena, bytes);
+    } catch (...) {
+        std::fprintf(stderr, "RAM_GROW_FAULT stage=read_exception code=0\n");
+        std::fflush(stderr);
+        std::_Exit(86);
+    }
+    if (step.buffered && fd_ >= 0) platform::advise_dontneed(fd_, file_off_, mapped_bytes_);
+    step.read_ns = grow_ns() - t;
+    if (!read_ok) return refuse("read");
+    if (!step.admit(GrowStep::Register)) return refuse("registration_budget");
+    t = grow_ns();
+    r.registered = detail::ops().host_register(r.arena, r.alloc_bytes);
+    step.register_ns = grow_ns() - t;
+    if (!r.registered) {
+        // A driver failure may refer to earlier asynchronous work. Retain an uncertain
+        // registration until process retirement. The injected allocator knows it failed cleanly.
+        if (detail::ops().host_register == detail::real_register)
+            r.state = detail::DynState::StrandedRegistered;
+        step.fatal = true;
+        return refuse("register");
+    }
+    t = grow_ns();
+    r.pinned = detail::ops().device_pointer(r.arena, &r.device) && r.device && ((uintptr_t) r.device % 16 == 0);
+    step.alias_ns = grow_ns() - t;
+    if (!r.pinned) {
+        step.fatal = true;
+        return refuse("alias");
+    }
+    t = grow_ns();
+    if (!step.admit(GrowStep::Publish) || step.gen != places_gen_ || !quiet()) return refuse("stale");
+    for (const auto& p : plan)
+        if (complement_offsets_[p.index] != kNoComplement || on_gpu(p.layer, p.expert)) return refuse("moved");
+    step.validate_ns = grow_ns() - t;
+    const bool committed = step.commit([&] {
+        if (step.added) { step.fatal = true; return; }
+        const auto begin = grow_ns();
+        r.base = base;
+        r.state = detail::DynState::Live;
+        step.host = (const uint8_t*) r.arena;
+        step.device = r.device;
+        for (const auto& p : plan) step.placed.push_back({p.layer, p.expert, p.file, p.size, p.offset});
+        homes_.push_back(r);
+        r.arena = nullptr;
+        for (const auto& p : plan) complement_offsets_[p.index] = base + p.offset;
+        homes_next_ = base + bytes;
+        ++places_gen_;
+        ++layout_gen_;
+        ++ram_changes_;
+        ram_added_total_ += bytes;
+        step.added = bytes;
+        step.count = plan.size();
+        step.published_ns = grow_ns();
+        step.publish_ns = step.published_ns - begin;
+    });
+    if (!committed && !step.added) return refuse("cancelled");
+    if (!committed || !step.added || step.fatal || complement_offsets_ != expected || spare_free_ != prior_spares) {
+        step.fatal = true;
+        return refuse("published_layout");
+    }
+    for (const auto& p : plan) {
+        if (resident_blob(p.layer, p.expert) != (const uint8_t*) homes_.back().arena + p.offset ||
+            device_alias(p.layer, p.expert) != homes_.back().device + p.offset) {
+            step.fatal = true;
+            return refuse("published_address");
+        }
+    }
+    return true;
+}
+
+// P8-1 B-1 -------------------------------------------------------------------------------------------------------
+
+bool FileExpertSource::grow_quiet() const {
+    return ram_elastic_ && complement_ready_ && !unpinned_ && pin_threads_.empty() && homes_pending_.empty() &&
+           staged_.empty() && !exchange_live() && stranded_.empty() && pending_free_bytes() == 0;
+}
+
+// The plan grow_one makes (the same order, widths and bounds), without allocating or reading anything.
+bool FileExpertSource::grow_plan(const std::vector<float>* usage, const std::vector<int32_t>* rank,
+                                 const std::function<bool(int32_t, int32_t)>& on_gpu, uint64_t cap, GrowPlan& plan,
+                                 std::string& err) const {
+    plan = GrowPlan{};
+    const auto refuse = [&](const char* why) { err = why; plan = GrowPlan{}; return false; };
+    if (cap != (64ull << 20) && cap != (128ull << 20) && cap != (256ull << 20)) return refuse("width");
+    if (!grow_quiet() || !on_gpu || ram_elastic_region_bytes_ < cap) return refuse("not_ready");
+    if (path_.empty()) return refuse("no_path");
+    const uint64_t page = platform::system_page_size();
+    const uint64_t base = std::max(homes_next_, homes_start());
+    if (!page || page > cap || base > UINT64_MAX - cap || places_gen_ == UINT64_MAX || layout_gen_ == UINT64_MAX)
+        return refuse("bounds");
+    uint64_t bytes = 0;
+    for (const auto& c : growth_candidates(usage, rank, on_gpu)) {
+        const size_t l = (size_t) c.layer;
+        const uint64_t size = layer_blob_bytes_[l];
+        if (!size || size > cap) return refuse("blob_size");
+        const uint64_t stride = detail::cache_complement_stride(size, page);
+        if (stride > cap - bytes) break;
+        const uint64_t at = layer_offsets_[l] + (uint64_t) c.expert * size;
+        if (at > mapped_bytes_ || size > mapped_bytes_ - at || file_off_ > UINT64_MAX - at - size)
+            return refuse("file_range");
+        plan.items.push_back({l * (size_t) n_expert_ + (size_t) c.expert, c.layer, c.expert, bytes, file_off_ + at, size});
+        plan.read += size;
+        bytes += stride;
+    }
+    if (plan.items.empty()) return refuse("no_experts");
+    plan.cap = cap;
+    plan.bytes = bytes;
+    plan.base = base;
+    plan.layout_gen = layout_gen_;
+    plan.places_gen = places_gen_;
+    plan.path = path_;
+    return true;
+}
+
+bool FileExpertSource::grow_publish(const GrowPlan& plan, detail::HomeRegion& r,
+                                    const std::function<bool(int32_t, int32_t)>& on_gpu, GrowStep& step,
+                                    std::string& err) {
+    const auto start = grow_ns();
+    const auto refuse = [&](const char* why) { err = why; return false; };
+    collect_free_failures();
+    step.cap = plan.cap;
+    step.planned = plan.items.size();
+    if (!on_gpu || !step.admit || !step.commit || step.added || plan.items.empty()) return refuse("not_ready");
+    if (!grow_quiet()) return refuse("stale");
+    // a structural change since the plan (a shrink, an expansion, a VRAM home change, a reload) discards it
+    if (plan.layout_gen != layout_gen_ || std::max(homes_next_, homes_start()) != plan.base) return refuse("layout_changed");
+    if (!r.dynamic || r.arena == nullptr || r.bytes != plan.bytes || r.alloc_bytes < plan.bytes ||
+        r.state != detail::DynState::Draining || !r.registered || !r.pinned || r.device == nullptr)
+        return refuse("not_prepared");
+    // each planned expert again: still on no tier (no RAM place, the GPU does not hold it); the others are left out
+    std::vector<const GrowPlan::Item*> keep;
+    keep.reserve(plan.items.size());
+    step.skipped_ram = step.skipped_gpu = step.kept_bytes = 0;
+    for (const auto& it : plan.items) {
+        if (it.index >= complement_offsets_.size()) return refuse("plan_range");
+        if (complement_offsets_[it.index] != kNoComplement) ++step.skipped_ram;
+        else if (on_gpu(it.layer, it.expert)) ++step.skipped_gpu;
+        else { keep.push_back(&it); step.kept_bytes += it.size; }
+    }
+    step.skipped = plan.items.size() - keep.size();
+    if (keep.empty()) return refuse("all_moved");
+    auto expected = complement_offsets_;
+    for (const auto* it : keep) expected[it->index] = plan.base + it->at;
+    const auto prior_spares = spare_free_;
+    homes_.reserve(homes_.size() + 1);
+    step.placed.clear();
+    step.placed.reserve(keep.size());
+    step.gen = places_gen_;
+    step.allocated = r.alloc_bytes;
+    step.read = plan.read;
+    if (!step.admit(GrowStep::Publish)) return refuse("publish_budget");
+    step.validate_ns = grow_ns() - start;
+    const bool committed = step.commit([&] {
+        if (step.added) { step.fatal = true; return; }
+        const auto begin = grow_ns();
+        r.base = plan.base;
+        r.state = detail::DynState::Live;
+        step.host = (const uint8_t*) r.arena;
+        step.device = r.device;
+        for (const auto* it : keep) step.placed.push_back({it->layer, it->expert, it->file, it->size, it->at});
+        homes_.push_back(r);
+        r.arena = nullptr;
+        for (const auto* it : keep) complement_offsets_[it->index] = plan.base + it->at;
+        homes_next_ = plan.base + plan.bytes;
+        ++places_gen_;
+        ++layout_gen_;
+        ++ram_changes_;
+        ram_added_total_ += plan.bytes;
+        step.added = plan.bytes;   // the whole region (the left-out experts' places stay unused in it)
+        step.count = keep.size();
+        step.published_ns = grow_ns();
+        step.publish_ns = step.published_ns - begin;
+    });
+    if (!committed && !step.added) return refuse("cancelled");
+    if (!committed || !step.added || step.fatal || complement_offsets_ != expected || spare_free_ != prior_spares) {
+        step.fatal = true;
+        return refuse("published_layout");
+    }
+    for (const auto* it : keep) {
+        if (resident_blob(it->layer, it->expert) != (const uint8_t*) homes_.back().arena + it->at ||
+            device_alias(it->layer, it->expert) != homes_.back().device + it->at) {
+            step.fatal = true;
+            return refuse("published_address");
+        }
+    }
+    return true;
+}
+
+bool FileExpertSource::dyn_region_live(const uint8_t* host) const {
+    for (const auto& h : homes_)
+        if (h.dynamic && h.state == detail::DynState::Live && (const uint8_t*) h.arena == host) return true;
+    return false;
+}
+
+bool FileExpertSource::grown_bytes_match(const GrowStep& step, std::vector<uint32_t>& crc_mem,
+                                         std::vector<uint32_t>& crc_file, uint64_t& mismatched,
+                                         std::string& err) const {
+    crc_mem.clear();
+    crc_file.clear();
+    mismatched = 0;
+    if (path_.empty()) { err = "no_path"; return false; }
+    std::FILE* f = std::fopen(path_.c_str(), "rb");
+    if (f == nullptr) { err = "open"; return false; }
+    std::vector<uint8_t> buf;
+    bool ok = true;
+    for (const auto& p : step.placed) {
+        const uint8_t* mem = resident_blob(p.layer, p.expert);
+        buf.resize((size_t) p.bytes);
+#if defined(_WIN32)
+        const bool seek = _fseeki64(f, (long long) p.file_off, SEEK_SET) == 0;
+#else
+        const bool seek = fseeko(f, (off_t) p.file_off, SEEK_SET) == 0;
+#endif
+        if (mem == nullptr || !seek || std::fread(buf.data(), 1, buf.size(), f) != buf.size()) {
+            err = mem == nullptr ? "not_resident" : "read";
+            ok = false;
+            break;
+        }
+        crc_mem.push_back(grow_crc32(mem, (size_t) p.bytes));
+        crc_file.push_back(grow_crc32(buf.data(), buf.size()));
+        if (std::memcmp(mem, buf.data(), buf.size()) != 0) ++mismatched;
+    }
+    std::fclose(f);
+    return ok;
 }
 
 bool FileExpertSource::expand_ram_experts(uint64_t target_bytes, const std::vector<float>* usage,
@@ -1588,24 +1980,8 @@ bool FileExpertSource::expand_ram_experts(uint64_t target_bytes, const std::vect
     out.before_bytes = out.after_bytes = elastic_resident_bytes();
     if (target_bytes <= out.before_bytes) return true;
 
-    const bool ranked = rank != nullptr && rank->size() >= complement_offsets_.size();
-    struct Cand { int32_t layer, expert; float use; int32_t rank; };
-    std::vector<Cand> cands;
-    for (int64_t l = 0; l < n_layers_; ++l)
-        for (int64_t e = 0; e < n_expert_; ++e) {
-            const size_t idx = (size_t) l * (size_t) n_expert_ + (size_t) e;
-            if (complement_offsets_[idx] != kNoComplement) continue;
-            if (on_gpu && on_gpu((int32_t) l, (int32_t) e)) continue;
-            cands.push_back({(int32_t) l, (int32_t) e, usage != nullptr && idx < usage->size() ? (*usage)[idx] : 0.0f,
-                             ranked ? (*rank)[idx] : std::numeric_limits<int32_t>::max()});
-        }
+    auto cands = growth_candidates(usage, rank, on_gpu);
     if (cands.empty()) { out.stop_reason = "every expert is held already"; return true; }
-    // the hottest experts the SSD serves first: the most used now, then the profile's rank
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-        if (a.use != b.use) return a.use > b.use;
-        if (a.rank != b.rank) return a.rank < b.rank;
-        return a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert;
-    });
     if (homes_next_ < homes_start()) homes_next_ = homes_start();
     const uint64_t page = std::max<uint64_t>(1, platform::system_page_size());
     size_t pos = 0;
@@ -1702,6 +2078,7 @@ bool FileExpertSource::expand_ram_experts(uint64_t target_bytes, const std::vect
         for (size_t m = 0; m < chunk.size(); ++m)
             complement_offsets_[(size_t) chunk[m].first * (size_t) n_expert_ + (size_t) chunk[m].second] = r.base + at[m];
         ++places_gen_;
+        ++layout_gen_;
         out.added_bytes += r.bytes;
         out.loaded_experts += (int64_t) chunk.size();
         ++out.steps;
@@ -1846,6 +2223,7 @@ uint64_t FileExpertSource::top_up(const std::vector<std::pair<int32_t, int32_t>>
     for (size_t k = 0; k < pick.size(); ++k)
         complement_offsets_[(size_t) pick[k].first * (size_t) n_expert_ + (size_t) pick[k].second] = complement_bytes_ + at[k];
     ++places_gen_;
+    ++layout_gen_;
     count = (int64_t) pick.size();
     return total;
 }

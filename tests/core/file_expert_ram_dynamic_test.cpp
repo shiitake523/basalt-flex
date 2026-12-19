@@ -24,6 +24,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -61,6 +62,7 @@ detail::DynHostOps g_real;
 struct Inject {
     int fail_register_at = -1, fail_devptr_at = -1, fail_read_at = -1;   // the n-th call fails (0-based), -1 never
     bool fail_unregister = false, fail_free = false;
+    int free_delay_ms = 0;   // P8-1: a slow free (the worker's), to see the frees in flight
     int registers = 0, devptrs = 0, reads = 0;
     int allocs = 0, frees = 0, unregister_calls = 0;
     std::map<void*, int> live;   // allocation -> 0 allocated, 1 registered
@@ -74,6 +76,7 @@ void* w_alloc(uint64_t b) {
 bool w_free(void* p) {
     require(g.live.count(p) == 1, "free of memory not allocated (double free)");
     require(g.live[p] == 0, "free of registered memory");
+    if (g.free_delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(g.free_delay_ms));
     if (g.fail_free) return false;
     ++g.frees;
     g.live.erase(p);
@@ -276,10 +279,50 @@ int run() {
     g = Inject{};
     src.set_ram_deferred_free(true);
     require(src.expand_ram_experts(fixed + 2 * region, nullptr, &prof_rank, on_gpu, nullptr, r, err) && r.steps == 2, err);
+    const FileExpertSource::RamStats q0 = src.ram_stats(on_gpu);
+    require(q0.free_queued == 0 && q0.free_done == 0 && q0.free_failed == 0 && q0.free_last_done_ns == 0,
+            "P8-1: nothing queued yet");
+    g.free_delay_ms = 300;   // P8-1: slow frees: the shrink returns while they are in flight
     require(src.shrink_ram_experts(fixed, nullptr, r, err), err);
     require(r.deferred_free && r.free_queued_bytes >= 2 * region && r.steps == 2 && r.new_stranded == 0 &&
                 g.unregister_calls == 2, "unregistered at once, the frees handed to the worker");
     require(src.elastic_resident_bytes() == fixed, "the given-back regions serve nothing");
+    {   // P8-1: in flight: pending, counted as physical, the finished count below the queued one
+        const basalt::core::FreeProgress p0 = src.free_progress();
+        const FileExpertSource::RamStats f = src.ram_stats(on_gpu);
+        require(p0.pending > 0 && f.pending_free_bytes > 0 && f.free_queued == 2 && p0.done < 2 && f.free_done < 2 &&
+                    p0.failed == 0 && f.free_failed == 0 && f.free_seq > q0.free_seq && f.free_last_queued_ns > 0 &&
+                    f.physical_bytes >= f.resident_bytes + f.pending_free_bytes,
+                "P8-1: the frees in flight are pending, counted and not finished");
+        // the engine's look between windows (free_note_look), every 5 ms while the frees run: the RAM tier (its walk,
+        // ram_stats, which numbers each reading) is read once, for the line, never while one of the two is done
+        basalt::core::FreeNoteMark mark;
+        int looks = 0, partial_looks = 0, reads = 0;
+        FileExpertSource::RamStats e;
+        const auto read = [&] {
+            ++reads;
+            return src.ram_stats(on_gpu);
+        };
+        for (;;) {
+            const basalt::core::FreeProgress p = src.free_progress();
+            ++looks;
+            if (p.done == 1 && p.pending > 0) ++partial_looks;
+            if (basalt::core::free_note_look(p, mark, read, e)) break;
+            require(looks < 4000, "P8-1: the frees end");
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        require(reads == 1 && partial_looks > 0 && e.free_seq == f.free_seq + 1 && mark.done == 2 && mark.failed == 0,
+                "P8-1: a partial free reads the counters only; the tier is read once, for the line");
+        require(e.free_done == 2 && e.free_queued == 2 && e.free_failed == 0 && e.pending_free_bytes == 0 &&
+                    e.free_last_done_ns >= e.free_last_queued_ns &&
+                    e.physical_bytes + f.pending_free_bytes == f.physical_bytes,
+                "P8-1: both finished: nothing pending, the counts and the later reading's number moved");
+        for (int i = 0; i < 20; ++i) require(!basalt::core::free_note_look(src.free_progress(), mark, read, e), "told once");
+        require(reads == 1, "P8-1: nothing more ended: no further read of the tier");
+        std::printf("  P8-1 RAM_FREE look: %d looks (%d with one of two done), 1 read of the tier\n", looks,
+                    partial_looks);
+    }
+    g.free_delay_ms = 0;
     src.wait_free_idle();
     st = check("deferred freed");
     require(g.frees == 2 && st.pending_free_bytes == 0 && st.async_frees >= 2 && g.live.empty(), "the worker freed both");
@@ -291,6 +334,22 @@ int run() {
     st = src.ram_stats(on_gpu);
     require(st.stranded_regions == 1 && st.stranded_bytes >= region && st.physical_bytes >= st.resident_bytes + st.stranded_bytes,
             "a failed deferred free is held and counted");
+    require(st.free_queued == 3 && st.free_done == 3 && st.free_failed == 1 && st.pending_free_bytes == 0,
+            "P8-1: a failed free is finished and counted as failed (held as stranded, not pending)");
+    {   // P8-1: a failed free is told at once: one read of the tier, then none (the mark of the two frees above)
+        basalt::core::FreeNoteMark mark{2, 0};
+        int reads = 0;
+        FileExpertSource::RamStats n;
+        const auto read = [&] {
+            ++reads;
+            return src.ram_stats(on_gpu);
+        };
+        require(basalt::core::free_note_look(src.free_progress(), mark, read, n) && reads == 1 && n.free_failed == 1 &&
+                    n.stranded_regions == 1 && mark.done == 3 && mark.failed == 1,
+                "P8-1: the failed free is due: the tier read once");
+        require(!basalt::core::free_note_look(src.free_progress(), mark, read, n) && reads == 1,
+                "P8-1: the failure told once");
+    }
     g.fail_free = false;
     const int unreg2 = g.unregister_calls;
     require(src.retry_stranded() == 1 && src.stranded_regions() == 0 && src.stranded_bytes() == 0, "the retry frees it");

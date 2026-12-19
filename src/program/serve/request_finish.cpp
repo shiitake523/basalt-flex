@@ -2,6 +2,10 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
+#include "basalt/core/diag.hpp"
+
+#include <string>
+
 namespace basalt::program::serve {
 
 // the VRAM share of the experts looked up while decoding; experts a bus copy or another GPU served are in neither
@@ -75,6 +79,21 @@ Flow Request::complete() {
                 runtime_.live_ok = true;
             }
         }
+    }
+    // P8-1 B-3 (--exp prompt_ids_log=1, tests only): the prompt ids this request ran on, as the engine took them (a
+    // text prompt tokenized here, ids respelled to a held conversation's pieces), for a check that two requests saw
+    // the same history; nothing is sent to the server, the line goes to the engine log
+    if (basalt::core::exp_flag("prompt_ids_log", 0) == 1) {
+        std::string line = "PROMPT_IDS n=" + std::to_string((long long) n) + " reused=" + std::to_string((long long) resume) +
+                           " from_text=" + std::to_string(from_text ? 1 : 0) + " cancelled=" + std::to_string(cancelled ? 1 : 0) +
+                           " ids=";
+        const int64_t k = std::min<int64_t>(n, (int64_t) ids.size());
+        for (int64_t i = 0; i < k; ++i) {
+            if (i) line += ',';
+            line += std::to_string((long long) ids[(size_t) i]);
+        }
+        line += '\n';
+        basalt::log::raw_text(line);
     }
     const DoneCounts dc = done_counts();
     // the prompt tokens this request read - all the fresh ones, or as far as the prompt pass got when a cancel
@@ -163,6 +182,11 @@ Flow Request::complete() {
             sl.sfx = std::move(sfx);
             sl.active = true;
             sl.phase = req_phase;
+            if (runtime_.grow_text_ && !runtime_.admit_hold && runtime_.live_imgs.empty() &&
+                runtime_.slot_session(runtime_.admit_slot).decode_grow_enabled()) {
+                sl.grow_request = runtime_.request_epoch_;
+                sl.grow_slot = ++runtime_.slot_epoch_;
+            }
             sl.pen_n = sl.phase.active_penalty_last_n();
             slot_init(sl);
             sl.x = x;

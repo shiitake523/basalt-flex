@@ -26,7 +26,8 @@ from serve.engine.errors import (ClientGone, EngineDied, EngineError, EngineStar
                                  ModelUnavailable, PartialVramChange, ServerStarting, StaleEngine)
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
-from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
+from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs, \
+    checked_completions as checked_completion_logprobs, completions_part as completion_logprobs_part
 from serve.config import PENALTY_WINDOW_MAX, _num, checked_sampling
 from serve.frontend import anthropic_to_messages, forced_call, openai_to_messages
 from serve.api.openai import checked_n, checked_return_progress, checked_stream_options, finish_reason, openai_chunks, openai_collect
@@ -84,6 +85,7 @@ OWN_PAGE_ROUTES = {
     "/v1/vram": "the VRAM reserve can be changed",
     "/v1/ram": "the RAM tier of the experts can be resized",
     "/v1/expert": "the active expert count can be changed",
+    "/v1/ram/grow": "manual decode growth",
     "/v1/trace": "a trace dump can be written",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
@@ -790,7 +792,7 @@ def make_handler(target: Service | Router):
                         raise ValueError("homes_only: no reserve_mib with it (nothing is resized)")
                     try:
                         out = router.vram(r, ev, mg, rb, eid, homes_only=True) if ho else router.vram(r, ev, mg, rb, eid)
-                        self._json(202 if out.get("status") == "pending" else 200, out)
+                        self._json({"busy": 409, "pending": 202}.get(out.get("status"), 200), out)
                     except StaleEngine as e:
                         self._json(409, {"error": {"type": "stale_engine", "message": str(e)}})
                     except PartialVramChange as e:            # the RAM step stays done: say so, never "nothing changed"
@@ -799,6 +801,15 @@ def make_handler(target: Service | Router):
                     except EngineDied as e:
                         self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                     return
+                if path == "/v1/ram/grow":
+                    if not shared.api_key or remote_reason(self.client_address, self.headers):
+                        return self._json(403, {"status": "local_auth_required"})
+                    if len(router.engines) != 1:
+                        return self._json(409, {"status": "unsupported"})
+                    svc = router.shown()
+                    ledger = getattr(svc.engine, "grow_ledger", None)
+                    out = ledger.ask(svc, req) if ledger else {"status": "unsupported"}
+                    return self._json({"applied": 200, "unknown": 503}.get(out["status"], 409), out)
                 if path == "/v1/ram":                        # resize the RAM tier of the experts, between requests
                     unknown = sorted(set(req) - {"resident_budget_mib", "if_idle", "mid_decode", "step_mib", "engine_id",
                                                  "reclaim_cache_mib"})
@@ -1435,6 +1446,9 @@ def make_handler(target: Service | Router):
             if stop is not None:
                 sampling["stop"] = stop
             sampling[BIAS_KEY] = checked_bias(req, self.svc.engine)
+            top = checked_completion_logprobs(req)            # a bad logprobs is a 400 before streaming
+            if top is not None:
+                sampling[LOGPROBS_KEY] = top
             self._open_live("cmpl-" + uuid.uuid4().hex[:24], req)
             self._take_turn(bool(req.get("stream")), prompt=prompt)
             self.svc.load()
@@ -1450,11 +1464,15 @@ def make_handler(target: Service | Router):
             cancel = self._client_cancel()
             stream = bool(req.get("stream"))
 
+            lp_items = []                                    # the logprobs not yet sent (a stream sends them with the next chunk)
+
             def pieces():
                 text = []
                 for kind, x in self.svc.run_raw(prompt_text, max_new, sampling, cancel, session=self._session_id(req),
                                                 live=self.live):
-                    if kind == "piece":
+                    if kind == "logprobs":
+                        lp_items.append(x)
+                    elif kind == "piece":
                         text.append(x)
                         yield x, None
                     elif kind == "ping":
@@ -1463,9 +1481,13 @@ def make_handler(target: Service | Router):
                         yield None, (x, "".join(text))
 
             def chunk(text_piece, finish=None):
-                return {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
-                        "model": self.svc.model,
-                        "choices": [{"index": 0, "text": text_piece or "", "finish_reason": finish}]}
+                c = {"id": self.live.id, "object": "text_completion.chunk", "created": int(time.time()),
+                     "model": self.svc.model,
+                     "choices": [{"index": 0, "text": text_piece or "", "finish_reason": finish}]}
+                if top is not None:
+                    c["choices"][0]["logprobs"] = completion_logprobs_part(lp_items)
+                    lp_items.clear()
+                return c
 
             if not stream:
                 text, tail = [], None
@@ -1483,6 +1505,8 @@ def make_handler(target: Service | Router):
                                     "stop_reason": stop_hit}],
                        "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                                  "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
+                if top is not None:
+                    out["choices"][0]["logprobs"] = completion_logprobs_part(lp_items)
                 return self._json(200, out)
             self._sse()
             head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it

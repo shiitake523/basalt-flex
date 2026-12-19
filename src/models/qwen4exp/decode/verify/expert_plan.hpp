@@ -87,6 +87,7 @@ struct DecMoe {
     unsigned long long* stage_src = nullptr;
     unsigned long long* stage_host = nullptr;
     uint64_t stage_gen = 0;
+    bool stage_dirty = false;
     int32_t* stage_k = nullptr;
     cudaStream_t st_s = nullptr;
     cudaEvent_t st_fork = nullptr, st_join = nullptr;

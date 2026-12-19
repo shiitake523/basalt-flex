@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/ram_grow.hpp"
 #include "basalt/core/vram_evict.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/window_parts.hpp"
@@ -382,6 +383,29 @@ public:
         (void) c; (void) reply;
         return {Status::NotImplemented, "this model cannot switch active expert count"};
     }
+    /// Either growth capability (spec=0's, or P8-1 D-1's DFlash2 one: decode_grow_spec).
+    virtual bool decode_grow_enabled() const { return false; }
+    /// P8-1 D-1 (--exp ram_mid_grow_spec=1): the background growth under DFlash2 (one slot, one GPU, mode A, 64 MiB).
+    virtual bool decode_grow_spec() const { return false; }
+    /// P8-1 D-1: at a round's end with DFlash2 drafts held, whether that round's drafts were read back, its commit
+    /// landed and its streams went idle without an error (waits for the commit; a CUDA error retires the process).
+    virtual bool decode_grow_settled() { return false; }
+    /// P8-1 D-2 diagnostics only (never a decision): the engine's own read-back mark (1 / 0), -1 when it has none.
+    virtual int decode_grow_taken_diag() const { return -1; }
+    /// One manual growth of `width` bytes (64, 128 or 256 MiB) at a drained decode boundary.
+    virtual bool decode_grow(uint64_t width, const core::GrowCommit&, std::string&) { (void) width; return false; }
+    /// P8-1 B-1 (--exp ram_grow_bg=1: mode A, 2: mode B, else 0): the growth prepared off the decode thread.
+    virtual int decode_grow_bg_mode() const { return 0; }
+    /// One boundary of a background growth (ticket `ticket`): 0 still preparing (no reply yet: `reply` describes this
+    /// boundary), 1 published, -1 refused or cancelled (`cancel`: drop the preparation).  `reply` as decode_grow's.
+    virtual int decode_grow_bg(uint64_t ticket, uint64_t width, const core::GrowCommit&, std::string& reply, bool cancel,
+                               bool safe) {
+        (void) ticket; (void) width; (void) cancel; (void) safe;
+        reply = "reason=unsupported";
+        return -1;
+    }
+    /// Diagnostics only (--exp ram_grow_diag=1): the grown experts' hits at a request's end; nothing otherwise.
+    virtual void decode_grow_diag(const char* when) { (void) when; }
     /// The running state at position `pos`: what cannot be rewound. Positional state stays valid below it.  Its size, which
     /// a checkpoint's host buffer takes, and the device regions it lives in (packed in this order into the checkpoint's
     /// bytes, the same list whatever the position) with the stream the session works on: the shared engine copies them
@@ -451,6 +475,11 @@ public:
     /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
     /// the slots a prompt chunk needs; -1 without an elastic KV.
     virtual int64_t kv_ceiling() { return -1; }
+    /// P8-1: deferred RAM frees (a shrink's regions handed to a worker) that finished since the last note: one
+    /// `RAM_FREE ...` line (no newline) with the RAM tier's free figures read now, once nothing is left in flight or
+    /// when a free failed; empty otherwise.  Cheap while nothing finished (two counters read under the worker's lock).
+    /// `waiting`: frees still in flight.  Called by the main thread only, between windows and between requests.
+    virtual std::string ram_free_note(bool& waiting) { waiting = false; return {}; }
     /// True when an elastic-KV session backs cells past its start base.
     virtual bool kv_above_base() const { return false; }
     /// Trim an elastic KV down to at least `keep` positions (0: down to its start base) and return freed VRAM to the expert

@@ -2,6 +2,7 @@
 // window, the rows the windows share, the groups that run as one batch through the model's sessions, then each slot's
 // accepted drafts, grammar, logprobs, tokens out and next drafts.
 #include "batch_plan.hpp"
+#include "hostreg_bench.hpp"
 #include "logprobs.hpp"
 #include "state.hpp"
 
@@ -10,6 +11,7 @@
 #include "basalt/core/window_clock.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/protocol.hpp"
 
 #include <cstdlib>
@@ -49,6 +51,7 @@ struct SlotWin {
     bool solo = true;
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
     bool emitted = false;    // the window's tokens are written (slot_window_emit)
+    bool grow_cold = false;  // P8-1 D-2: the window was a cold one, as its emit saw it (GrowMark::at_end reads it)
     bool confident = false;   // a batch round's window of stated-chance drafts: the rows batch_confident_shares gave it
     // the decode gap warnings: the window's Scope time and the model's parts over it
     double win_ms = 0;
@@ -59,6 +62,9 @@ struct SlotWin {
 // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, as its drafter's
 // own length rule keeps, or in a confident window as many as the limit).
 void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
+    bs[(size_t) b].grow_emitted = false;
+    bs[(size_t) b].grow_spec_ok = false;
+    bs[(size_t) b].grow_seen = {};
     BSlot& sl = bs[(size_t) b];
     basalt::model::ModelSession& s = slot_session(b);
     w.reading = !sl.pend.empty();
@@ -337,6 +343,21 @@ void Runtime::slot_window_emit(int b, SlotWin& w) {
     {
         const basalt::core::trace::Scope es(basalt::core::trace::Site::emit, &emit_ms_w);
         if (!w.line.empty()) basalt::protocol::emit_text(w.line + "\n");
+        BSlot& sl = bs[(size_t) b];
+        if (sl.grow_request && !w.line.empty()) {
+            const bool cold = slot_session(b).window_cold();
+            const GrowSpecWindow sw{slot_session(b).decode_grow_spec(), w.solo, w.drafting, w.from_sfx,
+                                    w.fin != nullptr, cold, (int64_t) sl.windows};
+            const bool plain = sl.windows > 1 && w.T == 1 && w.kept == 1 && !w.fin && !w.drafting && !cold;
+            w.grow_cold = cold;
+            sl.grow_emitted = GrowMark::at_emit(sw.spec, plain);   // DFlash2's: slot_window_end, after its drafts
+            sl.grow_seen = {1, (int8_t) plain, (int8_t) sw.emitted_ok(), (int8_t) sw.spec, (int8_t) w.solo,
+                            (int8_t) w.drafting, (int8_t) w.from_sfx, (int8_t) (w.fin != nullptr), (int8_t) cold,
+                            w.T, w.kept, (int64_t) sl.windows};
+            basalt::log::raw("RAM_GROW_EMIT request_epoch=%llu slot_epoch=%llu token_index=%lld emit_ns=%lld\n",
+                             (unsigned long long) sl.grow_request, (unsigned long long) sl.grow_slot,
+                             (long long) sl.produced, (long long) basalt::core::grow_time_ns());
+        }
     }
     gap_emit_ms += emit_ms_w;
 }
@@ -399,6 +420,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         }
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
         // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
+        bool extended = false;   // (the suffix drafter's lookup tail: never a DFlash2 growth's drafts)
         if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
             double joint = 1.0;
             for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
@@ -409,6 +431,7 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
                     const float q = (float) bpolicy->lookup_rate(tail_match);
                     for (int j = 0; j < ext; ++j) sl.dprob[sl.n_dr + j] = q;
                     sl.n_dr += ext;
+                    extended = true;
                 }
             }
         }
@@ -425,8 +448,16 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             if (!w.from_grammar) bpolicy->observe_chances(w.chance, T, a);
             else if (w.n_neural > 0) bpolicy->observe_chances(w.chance, w.n_neural + 1, std::min(a, w.n_neural));
         }
+        // P8-1 D-1: the drafts this round leaves were read back here without an error (the engine checks its own side)
+        sl.grow_spec_ok = !extended && !w.from_sfx && fin == nullptr && s.decode_grow_spec();
     } else {
         sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind
+    }
+    // P8-1 D-2: DFlash2's growth mark, here in both paths: the window drafted or not, its drafts read back (draft_end)
+    if (sl.grow_request && !w.reading) {
+        const GrowSpecWindow sw{s.decode_grow_spec(), w.solo, w.drafting, w.from_sfx, fin != nullptr, w.grow_cold,
+                                (int64_t) sl.windows};
+        if (sw.spec) sl.grow_emitted = GrowMark::at_end(sw, w.emitted, !w.line.empty(), sl.grow_spec_ok);
     }
     if (!basalt::core::diagnostics().draft_log.empty()) {
         static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
@@ -450,6 +481,14 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
 
 void Runtime::end_slot(int b, const char* fin) {
     BSlot& sl = bs[(size_t) b];
+    if (sl.grow_request) {
+        grow_.cancel();
+        basalt::log::raw("RAM_GROW_DONE request_epoch=%llu slot_epoch=%llu done_ns=%lld\n",
+                         (unsigned long long) sl.grow_request, (unsigned long long) sl.grow_slot,
+                         (long long) basalt::core::grow_time_ns());
+        slot_session(b).decode_grow_diag("bdone");   // nothing unless --exp ram_grow_diag=1 and a growth was diagnosed
+        hostreg_bench::decode_context_note("bdone");  // nothing unless --exp hostreg_bench=1 started the bench
+    }
     for (const std::string& l : gaps.take_lines()) basalt::log::raw_text(l);   // the last gap warning lines first
     if (const std::string sum = gaps.take_request_summary(b); !sum.empty()) basalt::log::raw_text(sum);
     // the request's expert lookups (hits, lookups, offloaded): the windows it ran in, shared ones counted for each slot
@@ -1002,6 +1041,7 @@ bool Runtime::batch_round() {
             if (!slot_window_finish(b, w)) return false;
             stats_lookups_end();
         }
+        grow_round_path_ = 1;
         ram_mid_at_round_end(act, any_reading);
         return true;
     }
@@ -1197,6 +1237,7 @@ bool Runtime::batch_round() {
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (measured) spolicy.observe(round_tokens, round_ms);
     if (draft_cost_on() && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
+    grow_round_path_ = 2;
     ram_mid_at_round_end(act, any_reading);
     return true;
 }
@@ -1206,11 +1247,194 @@ bool Runtime::batch_round() {
 // round is left running: its windows committed, its tokens out, its drafts read back (slot_window_end).  The RAM change
 // drains the rest itself (ram_command).  Several slots, a prompt read or a pipelined window: the next lone round, or
 // the idle point.
+void Runtime::apply_grow(int b, bool safe) {
+    using basalt::core::grow_time_ns;
+    const auto enter = grow_time_ns();
+    bool cancelled = false;
+    const auto ask = grow_.snapshot(cancelled);
+    std::string reply;
+    bool ok = false;
+    // P8-1 D-2 diagnostics (--exp ram_grow_diag=1 only): every condition of alive() / valid() as the first evaluation
+    // saw it, read without side effects (halted() is read as its parts: no ram_stop is set here)
+    const bool diag = basalt::core::exp_flag("ram_grow_diag", 0) == 1;
+    struct Parts {
+        int evals = 0, result = -1, n_lines = -1, lines_ok = -1, b0 = -1, one = -1, active = -1, stop = -1,
+            swapped = -1, admit = -1, ready = -1, halted = -1, match = -1, rammid = -1;
+        std::string front;
+    } vp, ap;
+    const auto parts = [&](Parts& p, bool with_lines, bool result) {
+        ++p.evals;
+        if (p.evals > 1) return;
+        p.result = result ? 1 : 0;
+        if (with_lines) {   // (the caller holds in_mu)
+            p.n_lines = (int) in_lines.size();
+            p.lines_ok = in_lines.empty() || (in_lines.size() == 1 && in_lines.front() == "RAM_MID_GROW") ? 1 : 0;
+            if (!in_lines.empty()) p.front = in_lines.front().substr(0, 24);
+        }
+        p.b0 = b == 0;
+        p.one = bs.size() == 1;
+        if (bs.size() == 1) {
+            p.active = bs[0].active;
+            p.stop = bs[0].stop;
+            p.swapped = bs[0].swapped;
+            p.match = ask.matches(bs[0].grow_request, bs[0].grow_slot);
+        }
+        p.admit = admit_hold;
+        p.ready = bs.empty() ? -1 : (int) slot_ready(0);
+        p.halted = stop_req.load() || stdin_lost.load() ||
+                   basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Critical;
+        p.rammid = ram_mid_.pending();
+    };
+    const auto valid = [&] {
+        std::lock_guard<std::mutex> lock(in_mu);
+        // An ask arriving during the window can still have its own wakeup marker queued.
+        const bool r = !(!in_lines.empty() && (in_lines.size() != 1 || in_lines.front() != "RAM_MID_GROW")) &&
+                       safe && b == 0 && bs.size() == 1 && bs[0].active && !bs[0].stop && !bs[0].swapped &&
+                       !admit_hold && slot_ready(0) && !halted() &&
+                       ask.matches(bs[0].grow_request, bs[0].grow_slot) && !ram_mid_.pending();
+        if (diag) parts(vp, true, r);
+        return r;
+    };
+    bool expired = false;
+    // P8-1 B-1 (--exp ram_grow_bg=1/2): a background growth spans several boundaries.  While its preparation runs
+    // the ticket stays latched and nothing is printed on stdout; a boundary that cannot go on drops it.
+    const int bg = bs.empty() ? 0 : slot_session(0).decode_grow_bg_mode();
+    if (bg) {
+        basalt::model::ModelSession& ses = slot_session(0);
+        // tests (--exp ram_grow_bg_max_age_ms): a shorter ticket life than the 30 s every ticket has; never longer
+        const double age_ms = basalt::core::exp_flag("ram_grow_bg_max_age_ms", 30000);
+        const int64_t age_ns = age_ms >= 500 && age_ms < 30000 ? (int64_t) (age_ms * 1e6) : GrowAsk::max_age_ns;
+        const auto alive = [&] {   // the request and the ticket still stand (the preparation may go on)
+            const bool r = b == 0 && bs.size() == 1 && bs[0].active && !bs[0].stop && !bs[0].swapped && !admit_hold &&
+                           !halted() && ask.matches(bs[0].grow_request, bs[0].grow_slot) && !ram_mid_.pending();
+            if (diag) parts(ap, false, r);
+            return r;
+        };
+        int r = -1;
+        if (cancelled || ask.expired(enter, age_ns) || !alive()) {
+            reply = cancelled ? "cancelled" : ask.expired(enter, age_ns) ? "expired" : "stale_or_unsafe";
+            r = ses.decode_grow_bg(ask.ticket, ask.delta_mib << 20, basalt::core::GrowCommit{}, reply, true, false);
+        } else {
+            r = ses.decode_grow_bg(ask.ticket, ask.delta_mib << 20, [&](const std::function<void()>& publish) {
+                return grow_.commit(ask.ticket, valid, publish, &expired, basalt::core::grow_time_ns, age_ns);
+            }, reply, false, valid());
+            if (r < 0 && expired) {
+                const std::string from = "reason=cancelled";
+                if (reply.rfind(from, 0) == 0) reply.replace(0, from.size(), "reason=expired");
+            }
+        }
+        if (diag) {
+            const auto line = [](const Parts& p) {
+                char t[400];
+                std::snprintf(t, sizeof t, "evals=%d result=%d n_lines=%d lines_ok=%d front=%s b0=%d one=%d active=%d "
+                              "stop=%d swapped=%d admit_hold=%d ready=%d halted=%d match=%d rammid=%d",
+                              p.evals, p.result, p.n_lines, p.lines_ok, p.front.empty() ? "-" : p.front.c_str(), p.b0,
+                              p.one, p.active, p.stop, p.swapped, p.admit, p.ready, p.halted, p.match, p.rammid);
+                return std::string(t);
+            };
+            for (char& c : vp.front) if (c == ' ') c = '_';
+            basalt::log::raw("RAM_GROW_APPLY id=%llu safe=%d cancelled=%d expired=%d r=%d reply=%s | alive %s | valid %s\n",
+                             (unsigned long long) ask.ticket, safe ? 1 : 0, cancelled ? 1 : 0, expired ? 1 : 0, r,
+                             reply.substr(0, 48).c_str(), line(ap).c_str(), line(vp).c_str());
+        }
+        if (r == 0) {
+            const auto out = grow_time_ns();
+            if (reply.rfind("phase=preparing", 0) != 0)
+                basalt::log::raw("RAM_GROW_PREP id=%llu request_epoch=%llu slot_epoch=%llu delta_mib=%llu "
+                                 "token_index=%lld enter_ns=%lld pause_ns=%lld %s\n",
+                                 (unsigned long long) ask.ticket, (unsigned long long) ask.request,
+                                 (unsigned long long) ask.slot, (unsigned long long) ask.delta_mib,
+                                 b < 0 ? 0LL : (long long) bs[(size_t) b].produced, (long long) enter,
+                                 (long long) (out - enter), reply.c_str());
+            return;   // still latched: a later boundary goes on
+        }
+        ok = r == 1;
+    } else if (cancelled) {
+        reply = "reason=cancelled";
+    } else if (ask.expired(enter)) {
+        reply = "reason=expired";
+    } else if (!valid()) {
+        reply = "reason=stale_or_unsafe";
+    } else {
+        ok = slot_session(b).decode_grow(ask.delta_mib << 20, [&](const std::function<void()>& publish) {
+            return grow_.commit(ask.ticket, valid, publish, &expired);
+        }, reply);
+        if (!ok && expired) {
+            const std::string from = "reason=cancelled";
+            if (reply.rfind(from, 0) == 0) reply.replace(0, from.size(), "reason=expired");
+        }
+    }
+    const auto exit = grow_time_ns();
+    grow_.finish();
+    std::printf("RAM_MID_GROW status=%s id=%llu request_epoch=%llu slot_epoch=%llu delta_mib=%llu token_index=%lld "
+                "received_ns=%lld enter_ns=%lld pause_ns=%lld %s\n",
+                ok ? "applied" : "refused", (unsigned long long) ask.ticket,
+                (unsigned long long) ask.request, (unsigned long long) ask.slot, (unsigned long long) ask.delta_mib,
+                b < 0 ? 0LL : (long long) bs[(size_t) b].produced, (long long) ask.received,
+                (long long) enter, (long long) (exit - enter), reply.c_str());
+    std::fflush(stdout);
+    basalt::log::raw("RAM_GROW_END id=%llu leave_ns=%lld\n",
+                     (unsigned long long) ask.ticket, (long long) grow_time_ns());
+}
+
 void Runtime::ram_mid_at_round_end(const std::vector<int>& act, bool any_reading) {
-    if (!ram_mid_.pending() || act.size() != 1 || any_reading) return;
-    const int b = act[0];
-    if (pipeline_slot_inflight(b) || !bs[(size_t) b].active || bs[(size_t) b].stop) return;
-    apply_pending_ram_mid(true);
+    const bool shrink = ram_mid_.pending();
+    if (act.size() == 1) {
+        const int b = act[0];
+        BSlot& sl = bs[(size_t) b];
+        if (sl.grow_request && sl.grow_emitted && sl.active && !sl.stop && !sl.grow_announced) {
+            std::printf("RAM_GROW_ACTIVE request_epoch=%llu slot_epoch=%llu\n",
+                        (unsigned long long) sl.grow_request, (unsigned long long) sl.grow_slot);
+            std::fflush(stdout);
+            sl.grow_announced = true;
+        }
+    }
+    if (shrink && act.size() == 1 && !any_reading) {
+        const int b = act[0];
+        if (!pipeline_slot_inflight(b) && bs[(size_t) b].active && !bs[(size_t) b].stop)
+            apply_pending_ram_mid(true);
+    }
+    if (!grow_.pending()) return;
+    if (bs.size() != 1 || act.size() != 1 || act[0] != 0) return apply_grow(-1, false);
+    const BSlot& sl = bs[0];
+    const GrowBoundary window{(size_t) sl.active, (size_t) slot_ready(0), any_reading || !sl.pend.empty(),
+                              sl.stop || shrink || halted(), pipeline_slot_inflight(0),
+                              sl.grow_emitted && sl.grow_announced && sl.imgs.empty(),
+                              sl.produced, sl.max_new};
+    // the drafts last: no drafts (spec=0), or a DFlash2 round's own read-back that the engine settles (it waits for the
+    // round's commit, so only when everything else holds)
+    const GrowDrafts drafts{sl.n_dr, slot_session(0).decode_grow_spec(), sl.grow_spec_ok};
+    // (the same evaluation as before, in the same order: the diagnostics below only note what it saw)
+    const bool wsafe = window.safe();
+    int settle_called = 0, settled = -1;
+    const bool safe = wsafe && drafts.host_only([&] {
+        settle_called = 1;
+        const bool r = slot_session(0).decode_grow_settled();
+        settled = r ? 1 : 0;
+        return r;
+    });
+    if (basalt::core::exp_flag("ram_grow_diag", 0) == 1) {   // P8-1 D-2: the boundary's every condition, as judged
+        bool cancelled = false;
+        const auto ask = grow_.snapshot(cancelled);
+        const auto now = basalt::core::grow_time_ns();
+        const auto& gs = sl.grow_seen;
+        basalt::log::raw("RAM_GROW_BOUNDARY id=%llu request_epoch=%llu slot_epoch=%llu age_ns=%lld path=%d cancelled=%d "
+                         "active=%zu ready=%zu reading=%d stopping=%d stop=%d shrink=%d pipeline=%d emitted=%d "
+                         "grow_emitted=%d announced=%d imgs_empty=%d produced=%lld limit=%lld window_safe=%d "
+                         "spec=%d n_dr=%d grow_spec_ok=%d taken=%d settle_called=%d settled=%d safe=%d "
+                         "seen=%d seen_plain=%d seen_spec_win=%d seen_spec=%d seen_solo=%d seen_drafting=%d "
+                         "seen_from_sfx=%d seen_fin=%d seen_cold=%d seen_T=%d seen_kept=%d seen_windows=%lld\n",
+                         (unsigned long long) ask.ticket, (unsigned long long) ask.request, (unsigned long long) ask.slot,
+                         (long long) (now - ask.received), grow_round_path_, cancelled ? 1 : 0, window.active,
+                         window.ready, window.reading ? 1 : 0, window.stopping ? 1 : 0, sl.stop ? 1 : 0, shrink ? 1 : 0,
+                         window.pipeline ? 1 : 0, window.emitted ? 1 : 0, sl.grow_emitted ? 1 : 0,
+                         sl.grow_announced ? 1 : 0, sl.imgs.empty() ? 1 : 0, (long long) sl.produced,
+                         (long long) sl.max_new, wsafe ? 1 : 0, drafts.spec ? 1 : 0, sl.n_dr, sl.grow_spec_ok ? 1 : 0,
+                         slot_session(0).decode_grow_taken_diag(), settle_called, settled, safe ? 1 : 0, gs.set,
+                         gs.plain, gs.spec_win, gs.spec, gs.solo, gs.drafting, gs.from_sfx, gs.fin, gs.cold, gs.T,
+                         gs.kept, (long long) gs.windows);
+    }
+    apply_grow(0, safe);
 }
 
 }  // namespace basalt::program::serve

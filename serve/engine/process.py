@@ -64,6 +64,7 @@ from serve.engine.flags import flag_value
 from serve.engine.errors import (EngineDied, EngineError, EngineSilent, EngineStartError, EngineStuck, ModelBusy,
                                  StaleEngine, WakeBlocked, split_err)
 from serve.engine.slots import AdmissionQueue
+from serve.engine.ram_grow import GrowLedger
 from serve.prompt import REPLY_KEY, PromptText, room_error
 from serve.util import vram
 from serve.util.console import tagged
@@ -116,6 +117,41 @@ def info_facts(line: str) -> dict:
         k, _, v = kv.partition("=")
         facts[k] = int(v) if v.lstrip("-").isdigit() else v
     return facts
+
+
+# P8-1: the RAM tier's figures that the deferred-free worker moves.  A reading carries ram_free_seq, the worker's
+# reading number (larger: read later); a reading older than one already applied never sets these again, so a reply
+# read before a RAM_FREE line and handled after it does not put back what the frees took away.
+RAM_FREE_FIGURES = frozenset((
+    "ram_pending_free_mib", "ram_physical_mib", "ram_stranded_mib", "ram_stranded_regions", "ram_async_frees",
+    "ram_async_free_max_ms", "ram_free_queued", "ram_free_done", "ram_free_failed", "ram_free_seq",
+))
+RAM_FREE_NOTES_KEPT = 64        # the last RAM_FREE lines kept for /v1/status and the logs (applied or dropped)
+# P8-1: what a restarted engine never takes over from its predecessor's `info`: the free worker's figures and the
+# RAM_FREE line counts (the new process counts from the start; its own INFO and replies set them)
+RAM_FREE_INFO_KEYS = RAM_FREE_FIGURES | {"ram_free_notes", "ram_free_notes_dropped"}
+# P8-1: the commands that change or read the engine's memory (RAM, RAM_MID, RAM_MID_GROW, VRAM, SLEEP, WAKE): each send
+# is kept with its time (time.monotonic), so a run can tell a RAM_FREE line's figures from a later command's reply
+RAM_COMMAND_WORDS = ("RAM", "VRAM", "SLEEP", "WAKE")
+RAM_COMMANDS_KEPT = 64
+
+
+def ram_free_verdict(facts: dict, pid, held: dict) -> str | None:
+    """Why a `RAM_FREE` line (its facts) must not be applied, None when it may: it names another engine process
+    (`pid`), it lacks its counts, or it is older than what `held` (the last reading set from this process) has: a
+    smaller reading number (ram_free_seq) or fewer queued frees (a later shrink queued more: an older generation)."""
+    if type(facts.get("pid")) is not int or facts["pid"] != pid:
+        return "engine"
+    if not all(type(facts.get(k)) is int and facts[k] >= 0 for k in
+               ("ram_free_queued", "ram_free_done", "ram_free_failed", "ram_free_seq", "ram_pending_free_mib",
+                "ram_physical_mib", "ram_stranded_mib")):
+        return "malformed"
+    q, s = held.get("ram_free_queued"), held.get("ram_free_seq")
+    if type(q) is int and facts["ram_free_queued"] < q:
+        return "generation"
+    if type(s) is int and facts["ram_free_seq"] < s:
+        return "older"
+    return None
 
 
 AUTO_FLAGS = "auto flags: "
@@ -307,8 +343,11 @@ class ProcessEngine:
         self.log_path = log
         if "slot_cv" not in self.__dict__:               # restart() wakes waiters even when the start failed
             self.slot_cv = threading.Condition()
+        if "ram_info_lock" not in self.__dict__:         # P8-1: kept across restart() so late replies serialize with it
+            self.ram_info_lock = threading.Lock()
         with self.slot_cv:
-            self.proc = None
+            with self._ram_lock():
+                self.proc = None
         self.pump, self.err_pump, self.log = None, None, None
         if "sleep_lock" not in self.__dict__:            # sleep, wake and close never overlap, across restarts too
             self.sleep_lock = threading.RLock()
@@ -323,7 +362,14 @@ class ProcessEngine:
         self.can_stop = False            # READY <ctx> stop
         self.last = {}
         self.slot_drafts = {}
-        self.info = {}                   # INFO key=value facts
+        if not hasattr(self, "grow_ledger"):
+            self.grow_ledger = GrowLedger()
+        with self._ram_lock():
+            self.info = {}                   # INFO key=value facts
+            self.ram_free_notes: list = []   # P8-1: the last RAM_FREE lines (applied or dropped), this process's
+            self.ram_free_mark = None        # P8-1: (process, ram_free_seq, ram_free_queued) of the last reading set
+            self.ram_commands: list = []     # P8-1: the last memory commands sent to this process (RAM_COMMAND_WORDS)
+            self.ram_commands_sent = 0
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
         self.conversation = {}           # the cache's figures from the engine's CONV lines; this process's only
         self.conversation_totals = None  # cumulative restore counts/tokens/ms from CONV restore lines; this process's only
@@ -358,7 +404,8 @@ class ProcessEngine:
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink or stamped else self.log,
                                   text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
             with self.slot_cv:
-                self.proc = proc
+                with self._ram_lock():
+                    self.proc = proc
         except OSError as e:                            # missing or not executable: nothing started, so this is a start error
             loading.set()                               # the narrator stops and the log handle goes back
             if log and self.log not in (None, subprocess.DEVNULL):
@@ -530,7 +577,10 @@ class ProcessEngine:
                     continue
                 if line.startswith("INFO "):                # a fact the engine updates as it runs; never a reply line
                     if self.proc is proc:
-                        self.info.update(info_facts(line))
+                        self.ram_info_update(proc, info_facts(line))
+                    continue
+                if line.startswith("RAM_FREE "):            # P8-1: deferred RAM frees ended; never a reply line
+                    self._ram_free(proc, line)
                     continue
                 if line.startswith(CONSOLE_LINES):          # the console's figures (STATS); never a reply line
                     if self.proc is proc:
@@ -547,6 +597,11 @@ class ProcessEngine:
                             ct["restored_ms"] += float(facts.get("restored_ms") or 0.0)
                             self.conversation_totals = ct
                     continue
+                if line.startswith(("RAM_GROW_ACTIVE ", "RAM_MID_GROW ")):
+                    self.grow_ledger.route(self, proc, line.split()[0], info_facts(line))
+                    continue
+                if line.startswith("BDONE ") and hasattr(self, "grow_ledger"):
+                    self.grow_ledger.route(self, proc, "BDONE", {})
                 if line.startswith("RAM_MID "):             # a RAM_MID answer, for its caller; never a reply line
                     self._route_ram_mid(proc, line)
                     continue
@@ -590,6 +645,8 @@ class ProcessEngine:
             lines.put(None)
             prompt_q.put(None)
             trace_q.put(None)
+            if hasattr(self, "grow_ledger"):
+                self.grow_ledger.route(self, proc, "EOF", {})
             self._end_ram_mid(proc)
             for q in slot_q:
                 q.put(None)
@@ -724,6 +781,95 @@ class ProcessEngine:
         return sum(kb.values()) >> 10 if len(kb) == 2 else None
 
     RESTART_RETRY_S = 15.0   # between restart() tries, for VRAM to be released
+    ram_free_mark = None     # P8-1: set per process in __init__ (these defaults serve an engine made without it)
+    ram_free_notes: list = []
+    ram_stale_replies = 0    # P8-1: RAM / RAM_MID / VRAM / growth readings of a process no longer running, dropped
+    ram_commands: list = []
+    ram_commands_sent = 0
+
+    def _ram_lock(self) -> threading.Lock:
+        """P8-1: the lock of the RAM figures' check and update (made at first use for an engine made without
+        __init__; dict.setdefault is atomic, so two threads never get two locks)."""
+        return self.__dict__.get("ram_info_lock") or self.__dict__.setdefault("ram_info_lock", threading.Lock())
+
+    def _apply_ram_locked(self, proc, figures: dict, extra: dict | None = None) -> tuple[bool, bool]:
+        """P8-1: caller holds `_ram_lock()`. Check process ownership and apply RAM figures (with `ram_free_seq`
+        non-rewind protection) plus optional companion `extra` fields atomically. Returns `(matched, fresh)`."""
+        cur = getattr(self, "proc", None)
+        if proc is None:
+            proc = cur
+        elif cur is not proc:                        # a reply of the process before a restart: never the new one's
+            self.ram_stale_replies = int(getattr(self, "ram_stale_replies", 0) or 0) + 1
+            return False, False
+        fresh = True
+        if figures:
+            seq, held = figures.get("ram_free_seq"), self._ram_free_held(proc)
+            fresh = not (type(seq) is int and type(held.get("ram_free_seq")) is int and seq < held["ram_free_seq"])
+            self.info.update(figures if fresh else {k: v for k, v in figures.items() if k not in RAM_FREE_FIGURES})
+            if fresh and type(seq) is int:
+                self.ram_free_mark = (proc, seq, figures.get("ram_free_queued"))
+        if extra:
+            self.info.update(extra)
+        return True, fresh
+
+    def ram_info_update(self, proc, facts: dict) -> bool:
+        """P8-1: apply a reading of the engine's RAM tier (the `ram_*` / `dxgi_*` figures of an INFO line or of a RAM,
+        RAM_MID, VRAM or growth reply) to `info`, for engine process `proc` only: the process the command was sent to
+        (None: the current one, for a reading with no command, like a test's).  Another process's reading is dropped
+        and counted (ram_stale_replies).  A reading
+        older than one already applied (a smaller ram_free_seq) leaves the free worker's figures (RAM_FREE_FIGURES) as
+        they are and sets the rest.  Returns whether those figures were set.  Never waits for the engine."""
+        with self._ram_lock():
+            matched, fresh = self._apply_ram_locked(proc, facts)
+            return matched and fresh
+
+    def _ram_free_held(self, proc) -> dict:
+        """The reading number and queued count last set for engine process `proc` (empty for another process: a
+        restarted engine counts from the start again)."""
+        m = self.ram_free_mark
+        return {"ram_free_seq": m[1], "ram_free_queued": m[2]} if m and m[0] is proc else {}
+
+    def _sent_to(self):
+        """P8-1: the process a command goes to now and its write lock, read together (restart() replaces both under
+        slot_cv); the reply is that process's reading only.  An engine made without __init__ (a test's) has no lock:
+        (its proc, None), and the command goes through _send as it is."""
+        cv = self.__dict__.get("slot_cv")
+        if cv is None or "wlock" not in self.__dict__:
+            return getattr(self, "proc", None), None
+        with cv:
+            return self.proc, self.wlock
+
+    def _ram_reply(self, proc, out: dict, extra: dict | None = None) -> bool:
+        """P8-1: a RAM, RAM_MID or VRAM reply's `ram_*` / `dxgi_*` figures and optional companion fields (`extra`),
+        read from engine process `proc` (the one the command was sent to): checked and applied atomically under
+        `_ram_lock()`. Returns False when another process runs now (the reply is dropped and counted in
+        `ram_stale_replies`, and neither figures nor companion fields are written)."""
+        figures = {k: v for k, v in out.items() if k.startswith(("ram_", "dxgi_"))}
+        with self._ram_lock():
+            matched, _ = self._apply_ram_locked(proc, figures, extra)
+            return matched
+
+    def _ram_free(self, proc, line: str) -> None:
+        """P8-1: a `RAM_FREE` line (deferred RAM frees ended, read by the main thread of the engine): its free figures
+        go to `info` when it is this engine process's and no older than the last reading set (ram_free_verdict);
+        else it is dropped.  A failed free shows as ram_stranded_mib > 0 and frees still in flight as ram_pending_free_mib > 0:
+        both stay held, as the engine reported them.  Kept in ram_free_notes either way.  Runs on the reader thread
+        and never waits for the engine."""
+        facts = self.parse_ram_line(line)
+        with self._ram_lock():
+            why = "engine" if self.proc is not proc else ram_free_verdict(facts, proc.pid, self._ram_free_held(proc))
+            if why is None:
+                self.info.update({k: v for k, v in facts.items() if k in RAM_FREE_FIGURES})
+                self.ram_free_mark = (proc, facts["ram_free_seq"], facts["ram_free_queued"])
+                self.info["ram_free_notes"] = int(self.info.get("ram_free_notes") or 0) + 1
+            elif self.proc is proc:
+                self.info["ram_free_notes_dropped"] = int(self.info.get("ram_free_notes_dropped") or 0) + 1
+            if self.proc is proc:
+                note = {"t": round(time.monotonic(), 4), "applied": why is None, "why": why, "pid": proc.pid,
+                        **{k: facts.get(k) for k in ("ram_free_seq", "ram_free_queued", "ram_free_done",
+                                                     "ram_free_failed", "ram_pending_free_mib", "ram_physical_mib",
+                                                     "ram_stranded_mib", "note_ns")}}
+                self.ram_free_notes = (self.ram_free_notes + [note])[-RAM_FREE_NOTES_KEPT:]
 
     def restart(self, tries: int = 3):
         """Start the engine again after it died; a start that exits before READY is retried."""
@@ -756,7 +902,9 @@ class ProcessEngine:
             with self.slot_cv:                   # wake the requests that waited through the restart
                 self.starting = False
                 self.slot_cv.notify_all()
-        self.info = {**info, **self.info}
+        # P8-1: the predecessor's free figures and RAM_FREE counts stay behind (its frees ended with it)
+        with self._ram_lock():
+            self.info = {**{k: v for k, v in info.items() if k not in RAM_FREE_INFO_KEYS}, **self.info}
 
     def _parse_done(self, line):
         f = line.split()
@@ -830,8 +978,9 @@ class ProcessEngine:
             command = f"RAM reclaim={int(reclaim_cache_mib)}"
         if shrink_only and budget_mib is not None:
             command += " shrink"                         # refused, nothing changed, when it would grow the tier
+        proc, wlock = self._sent_to()                    # P8-1: its reply is this process's reading only
         try:
-            self._send(command)
+            self._send(command) if wlock is None else self._send(command, target=(proc, wlock))
         except EngineDied:
             self._retire("the RAM command failed")
             raise
@@ -853,9 +1002,10 @@ class ProcessEngine:
                     raise ValueError(str(out.get("error") or "the engine refused the RAM command").replace("_", " "))
                 if reclaim_cache_mib:
                     return out
-                self.info.update({k: v for k, v in out.items() if k.startswith(("ram_", "dxgi_"))})
-                self.info["ram_experts_mib"] = out.get("ram_resident_mib", self.info.get("ram_experts_mib"))
-                self.info["ram"] = dict(out, at=round(time.time(), 3))
+                extra = {"ram": dict(out, at=round(time.time(), 3))}
+                if "ram_resident_mib" in out:
+                    extra["ram_experts_mib"] = out["ram_resident_mib"]
+                self._ram_reply(proc, out, extra=extra)
                 return out
             if time.monotonic() > deadline:
                 self._retire("the RAM command timed out")
@@ -869,8 +1019,9 @@ class ProcessEngine:
         command = f"EXPERT {int(expert_count)}"
         if expert_norm:
             command += f" {expert_norm}"
+        proc, wlock = self._sent_to()                    # P8-1: its reply is this process's reading only
         try:
-            self._send(command)
+            self._send(command) if wlock is None else self._send(command, target=(proc, wlock))
         except EngineDied:
             self._retire("the EXPERT command failed")
             raise
@@ -894,10 +1045,10 @@ class ProcessEngine:
                     if err.strip().lower() == "busy":
                         raise ModelBusy("the engine is busy")
                     raise ValueError(err)
-                for key in ("expert_count", "trained_expert_count", "expert_norm",
-                            "expert_slots", "expert_cache_mib", "vram_free_mib"):
-                    if key in out:
-                        self.info[key] = out[key]
+                extra = {key: out[key] for key in ("expert_count", "trained_expert_count", "expert_norm",
+                                                   "expert_slots", "expert_cache_mib", "vram_free_mib")
+                         if key in out}
+                self._ram_reply(proc, {}, extra=extra)
                 return out
             if time.monotonic() > deadline:
                 self._retire("the EXPERT command timed out")
@@ -956,8 +1107,9 @@ class ProcessEngine:
         if not self.alive():
             raise EngineDied("the engine is not running")
         what = command.split()[0]
+        proc, wlock = self._sent_to()                    # P8-1: its reply is this process's reading only
         try:
-            self._send(command)
+            self._send(command) if wlock is None else self._send(command, target=(proc, wlock))
         except EngineDied:
             self._retire(f"the {what} command failed")
             raise
@@ -978,13 +1130,14 @@ class ProcessEngine:
                 for kv in line.split()[1:]:
                     k, _, v = kv.partition("=")
                     out[k] = int(v) if v.lstrip("-").isdigit() else v
-                self.info.update({k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out})
                 # P7-N2-4: an engine that adds the RAM tier's figures to its VRAM line keeps the status fresh
-                # (ram_vram_home_mib, ram_pending_free_mib, ram_stranded_mib, dxgi_*), as a RAM reply does
-                if "ram_resident_mib" in out:
-                    self.info.update({k: v for k, v in self.parse_ram_line(line).items()
-                                      if k.startswith(("ram_", "dxgi_")) and k != "ram_homes_mib"})
-                self.info["vram"] = out
+                # (ram_vram_home_mib, ram_pending_free_mib, ram_stranded_mib, dxgi_*), as a RAM reply does.
+                # P8-1: for the process the command went to only (a reply read after a restart sets nothing)
+                figures = {k: v for k, v in self.parse_ram_line(line).items()
+                           if k.startswith(("ram_", "dxgi_")) and k != "ram_homes_mib"} if "ram_resident_mib" in out else {}
+                extra = {k: out[k] for k in ("expert_slots", "vram_free_mib") if k in out}
+                extra["vram"] = out
+                self._ram_reply(proc, figures, extra=extra)
                 return out
             if time.monotonic() > deadline:
                 self._retire(f"the {what} command timed out")
@@ -1071,8 +1224,8 @@ class ProcessEngine:
                 out["engine_id"] = eid
                 if status == "error":
                     raise ValueError(str(out.get("error") or "the engine refused the RAM_MID shrink").replace("_", " "))
-                if status == "ok":
-                    self.info.update({k: v for k, v in out.items() if k.startswith(("ram_", "dxgi_"))})
+                if status == "ok":                       # P8-1: the process it was sent to only (not a successor)
+                    self._ram_reply(proc, out)
                 return out
         finally:
             with self.ram_mid_lock:
@@ -1280,6 +1433,11 @@ class ProcessEngine:
         try:
             proc, lock = (self.proc, self.wlock) if target is None else target
             with lock:
+                if text.startswith(RAM_COMMAND_WORDS):  # P8-1: kept with its send time (before the write)
+                    row = {"t": round(time.monotonic(), 4), "word": text.split(" ", 1)[0],
+                           "pid": getattr(proc, "pid", None)}
+                    self.ram_commands = (list(self.ram_commands) + [row])[-RAM_COMMANDS_KEPT:]
+                    self.ram_commands_sent = int(self.ram_commands_sent or 0) + 1
                 proc.stdin.write(text + "\n")
                 proc.stdin.flush()
         except (OSError, ValueError, AttributeError):    # the pipe is gone

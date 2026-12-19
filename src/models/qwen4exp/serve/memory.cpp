@@ -1,5 +1,10 @@
 // src/models/qwen4exp/serve/memory.cpp - memory operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/diag.hpp"
+#include "basalt/core/grow_diag.hpp"
+#include "basalt/core/grow_caps.hpp"
+#include <cstring>
+#include <sstream>
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 
@@ -7,6 +12,8 @@
 #include "basalt/core/ram_load.hpp"
 #include "basalt/core/vram_evict.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
+#include <chrono>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -211,6 +218,7 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
     if (peer.valid() && !for_sleep) { e = "VRAM: not with a peer card (gpu-mode peer)"; return false; }
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "VRAM: a prompt's loan is still out"; return false; }
+    decode_grow_bg_drop("vram_priority");   // P8-1 B-2: a VRAM change goes first; the preparation is given back
     // the same drain as a RAM change (ram_command): nothing reads the places or the slots while they change
     ba_join();
     basalt::prefill::Gemm::drain_ple_warms();   // P7-N2-4R-2A: no warm holds memory while the cache changes
@@ -455,14 +463,15 @@ std::string QfnEngine::ram_words() {
     const bool dxgi = on && basalt::core::host_nonlocal_memory(budget, usage);
     std::string why;
     const bool allow = on && basalt::core::host_pin_budget(allowance, why);
-    char line[1200];
+    char line[1400];
     std::snprintf(line, sizeof line,
                   "ram_elastic=%d ram_mid=%d ram_resident_mib=%lld ram_fixed_mib=%lld ram_dynamic_mib=%lld ram_vram_home_mib=%lld "
                   "ram_stranded_mib=%lld ram_stranded_regions=%lld ram_physical_mib=%lld ram_min_mib=%lld "
                   "ram_max_mib=%lld ram_pinned_mib=%lld ram_ssd_mib=%lld ram_ssd_experts=%lld ram_regions=%lld "
                   "ram_changes=%lld ram_step_mib=%lld dxgi_known=%d dxgi_budget_mib=%lld dxgi_usage_mib=%lld "
                   "dxgi_allowance_mib=%lld ram_pending_free_mib=%lld ram_async_frees=%lld ram_async_free_max_ms=%.1f "
-                  "ram_deferred_free=%d vram_evict=%d ",
+                  "ram_deferred_free=%d vram_evict=%d ram_free_queued=%lld ram_free_done=%lld ram_free_failed=%lld "
+                  "ram_free_seq=%lld ",
                   on ? 1 : 0, on ? 1 : 0, (long long) (st.resident_bytes >> 20), (long long) (st.fixed_bytes >> 20),
                   (long long) (st.dynamic_bytes >> 20), (long long) (st.vram_home_bytes >> 20),
                   (long long) (st.stranded_bytes >> 20), (long long) st.stranded_regions,
@@ -472,9 +481,568 @@ std::string QfnEngine::ram_words() {
                   (long long) st.regions, (long long) st.changes, (long long) o.ram_elastic_region_mib, dxgi ? 1 : 0,
                   (long long) (budget >> 20), (long long) (usage >> 20), (long long) (allow ? (allowance >> 20) : -1),
                   (long long) (st.pending_free_bytes >> 20), (long long) st.async_frees, st.async_free_max_ms,
-                  src.ram_deferred_free() ? 1 : 0, on && xcache.segmented() ? 1 : 0);
+                  src.ram_deferred_free() ? 1 : 0, on && xcache.segmented() ? 1 : 0, (long long) st.free_queued,
+                  (long long) st.free_done, (long long) st.free_failed, (long long) st.free_seq);
     return std::string(line) + "ram_cache_reclaim=" +
-        (on && src.file_mapped() && basalt::platform::mapped_reclaim_supported() ? "1 " : "0 ");
+        (on && src.file_mapped() && basalt::platform::mapped_reclaim_supported() ? "1 " : "0 ") +
+        (grow_bg_ ? grow_bg_->words() : std::string());
+}
+
+// P8-1: the end of the deferred frees, told to the server without waiting for a command.  The free worker never
+// writes: the main thread asks here between windows and between requests.  Nothing is said while the worker's finished
+// count has not moved, nor while more is in flight and no free failed (the line comes when the last one ends); both
+// are told from the worker's counters alone, so the RAM tier (its walk of every layer and expert) is read only for a
+// line (free_note_look).  The line carries the worker's counts and the reading's number (ram_free_seq), so the server
+// keeps the later of this reading and a reply read before it, and the RAM tier's free figures read now (a failed free
+// shows as stranded).
+std::string QfnEngine::ram_free_note(bool& waiting) {
+    waiting = false;
+    if (srcp != &src || !src.complement_ready()) return {};
+    const basalt::core::FreeProgress p = src.free_progress();
+    waiting = p.pending > 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    basalt::core::FileExpertSource::RamStats st;
+    if (!basalt::core::free_note_look(
+            p, free_note_, [&] { return src.ram_stats([this](int32_t l, int32_t e) { return expert_on_gpu(l, e); }); },
+            st))
+        return {};
+    waiting = st.pending_free_bytes > 0;
+    const auto t1 = std::chrono::steady_clock::now();
+    char line[800];
+    std::snprintf(line, sizeof line,
+                  "RAM_FREE pid=%lld ram_free_queued=%lld ram_free_done=%lld ram_free_failed=%lld ram_free_seq=%lld "
+                  "ram_pending_free_mib=%lld ram_physical_mib=%lld ram_stranded_mib=%lld ram_stranded_regions=%lld "
+                  "ram_async_frees=%lld ram_async_free_max_ms=%.1f free_last_queued_ns=%llu free_last_done_ns=%llu "
+                  "note_ns=%llu note_us=%.1f",
+                  (long long) basalt::platform::process_id(), (long long) st.free_queued, (long long) st.free_done,
+                  (long long) st.free_failed, (long long) st.free_seq, (long long) (st.pending_free_bytes >> 20),
+                  (long long) (st.physical_bytes >> 20), (long long) (st.stranded_bytes >> 20),
+                  (long long) st.stranded_regions, (long long) st.async_frees, st.async_free_max_ms,
+                  (unsigned long long) st.free_last_queued_ns, (unsigned long long) st.free_last_done_ns,
+                  (unsigned long long) std::chrono::duration_cast<std::chrono::nanoseconds>(
+                      t1.time_since_epoch()).count(),
+                  std::chrono::duration<double, std::micro>(t1 - t0).count());
+    return line;
+}
+
+bool QfnEngine::decode_grow_enabled() const {
+    return basalt::core::exp_flag("ram_mid_grow", 0) == 1 && o.serve && o.explicit_spec_zero &&
+           no_spec && o.spec == 1 && !o.suffix_draft && !df_on && !mtp_on && !batch_spec &&
+           o.batch == 1 && o.gpus.cards.size() == 1 && !multi_gpu && !pipe_on && !peer.valid() &&
+           xpeers.empty() && srcp == &src && src.ram_elastic() && src.complement_ready() &&
+           !g.dense() && !grow_fault_.latched.load();
+}
+
+basalt::core::GrowSpecCaps QfnEngine::decode_grow_spec_caps() const {
+    basalt::core::GrowSpecCaps c;   // the rule itself: include/basalt/core/grow_caps.hpp (CPU tests read it too)
+    c.mid_grow = basalt::core::exp_flag("ram_mid_grow", 0);
+    c.mid_grow_spec = basalt::core::exp_flag("ram_mid_grow_spec", 0);
+    c.grow_bg = basalt::core::exp_flag("ram_grow_bg", 0);
+    c.serve = o.serve;
+    c.dflash2 = df_on;
+    c.mtp = mtp_on;
+    c.suffix = o.suffix_draft != 0;
+    c.batch = o.batch;
+    c.spec = o.spec;
+    c.cards = o.gpus.cards.size();
+    c.multi_gpu = multi_gpu;
+    c.pipeline = pipe_on;
+    c.peer = peer.valid();
+    c.xpeers = !xpeers.empty();
+    c.own_source = srcp == &src;
+    c.elastic = c.own_source && src.ram_elastic();
+    c.complement = c.own_source && src.complement_ready();
+    c.dense = g.dense();
+    c.fault = grow_fault_.latched.load();
+    return c;
+}
+
+// P8-1 D-1: a round's end with DFlash2 drafts held is a growth boundary only when this round's drafts were read back on
+// its solo window (spec_taken_), the verifier's commit landed (its own stream) and the window's stream is idle without
+// an error.  A commit or stream error retires the process (the boundary cannot prove the device is quiet).
+bool QfnEngine::decode_grow_settled() {
+    // P8-1 D-2 diagnostics (--exp ram_grow_diag=1 only): which check decided, as it decided (nothing re-run)
+    const bool diag = basalt::core::exp_flag("ram_grow_diag", 0) == 1;
+    const auto said = [&](const char* why, int commit, int query, bool r) {
+        if (diag)
+            basalt::log::raw("RAM_GROW_SETTLE why=%s taken=%d commit=%d query=%d settled=%d\n", why, spec_taken_ ? 1 : 0,
+                             commit, query, r ? 1 : 0);
+        return r;
+    };
+    if (!decode_grow_spec_enabled()) return said("not_spec", -1, -1, false);
+    if (!spec_taken_) return said("not_taken", -1, -1, false);
+    if (!reading_.empty()) return said("reading", -1, -1, false);
+    if (ov_active) return said("ov_active", -1, -1, false);
+    if (adapt_failed_) return said("adapt_failed", -1, -1, false);
+    for (const auto& p : pf_parts) if (!p.lent.empty()) return said("lent", -1, -1, false);
+    std::string why;
+    if (!commit_settle(why) || !ver.wait_commit(why)) {
+        basalt::log::error("basalt serve", "RAM grow fault: spec commit: %s", why.c_str());
+        std::fprintf(stderr, "RAM_GROW_FAULT stage=spec_commit code=0\n");
+        std::fflush(stderr);
+        grow_fault_.retire();
+    }
+    const cudaError_t q = cudaStreamQuery(ver.stream());
+    if (q == cudaErrorNotReady) return said("not_ready", 1, (int) q, false);
+    grow_fault_.require(q == cudaSuccess, "spec_stream", (int) q);
+    return said("ok", 1, 0, true);
+}
+
+bool QfnEngine::decode_grow(uint64_t width, const basalt::core::GrowCommit& commit, std::string& reply) try {
+    using basalt::core::grow_time_ns;
+    using Source = basalt::core::FileExpertSource;
+    using Step = Source::GrowStep;
+    const auto fault = [&](const char* what) {
+        basalt::log::error("basalt serve", "RAM grow fault: %s", what);
+        grow_fault_.retire();
+    };
+    reply = "reason=not_ready";
+    if (width % (1ull << 20) || !basalt::core::grow_width_ok(width >> 20)) {
+        reply = "reason=width";
+        return false;
+    }
+    if (!decode_grow_enabled() || !reading_.empty() || ov_active || adapt_failed_) return false;
+    for (const auto& p : pf_parts) if (!p.lent.empty()) return false;
+    std::string why;
+    Step step;
+    step.cap = width;
+    const uint64_t reserve_bytes = basalt::core::grow_reserve_bytes(width);
+    basalt::core::GrowSample samples[4];
+    int64_t publish_fresh_at = 0;
+    auto observe = [&](basalt::core::GrowSample& snap, Step::Phase phase) {
+        size_t free = 0, total = 0;
+        snap.nvml_at = grow_time_ns();
+        if (!basalt::core::nvml_device_memory(free, total) || free > total) return false;
+        snap.nvml = free;
+        snap.ram_at = grow_time_ns();
+        basalt::platform::HostMemory host;
+        if (!basalt::platform::host_available_memory(host)) return false;
+        snap.ram = host.available;
+        const uint64_t reserve = basalt::platform::ram_reserve();
+        const uint64_t charge = phase == Step::Allocate ? reserve_bytes : 0;
+        if (host.pinnable < reserve || host.pinnable - reserve < charge ||
+            host.pinnable - reserve - charge < src.homes_reserve()) return false;
+        snap.commit_at = grow_time_ns();
+        if (!basalt::platform::commit_charge(snap.commit, snap.limit)) return false;
+        snap.dxgi_at = grow_time_ns();
+        uint64_t budget = 0, usage = 0;
+        if (!basalt::core::host_nonlocal_memory(budget, usage) || usage > budget ||
+            !basalt::core::host_pin_budget(snap.dxgi, why)) return false;
+        snap.dxgi = std::min(snap.dxgi, budget - usage);
+        const bool guard = basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok;
+        snap.decided_at = grow_time_ns();
+        return guard && snap.allows(snap.decided_at, phase == Step::Allocate, phase == Step::Publish, width);
+    };
+    // An admission sample is separate from the pre-allocation sample after the drain.
+    if (!observe(samples[3], Step::Allocate)) {
+        reply = "reason=admission_budget";
+        return false;
+    }
+    const auto admitted = grow_time_ns();
+    const auto start = grow_time_ns();
+    if (drive.d.pool) drive.d.pool->idle_stop();
+    ba_join();
+    basalt::prefill::Gemm::drain_ple_warms();
+    const auto joined = grow_time_ns();
+    if (!commit_settle(why) || !ver.wait_commit(why)) fault("commit");
+    const auto settled = grow_time_ns();
+    if (!apply_pending(true)) fault("pending");
+    const auto applied = grow_time_ns();
+    if (!xq_drain() || ba_job || adapt_failed_ || !pending.empty() || !pending_spare.empty() ||
+        xq_stage || xq_unsettled || !xq.empty() || xq_error != cudaSuccess) fault("adaptive");
+    const auto drained = grow_time_ns();
+    for (const auto& st : stages) if (st->adapt_live) fault("stage_live");
+    const auto sync = cudaDeviceSynchronize();
+    grow_fault_.require(sync == cudaSuccess, "cudaDeviceSynchronize", (int) sync);
+    const auto synced = grow_time_ns();
+    src.drain_advise();
+    src.wait_free_idle();
+    const auto idle = grow_time_ns();
+    if (!src.check_places(why)) fault("before_places");
+    const auto gpu = [this](int32_t l, int32_t e) { return expert_on_gpu(l, e); };
+    const auto before = src.ram_stats(gpu);
+    if (before.pending_free_bytes || before.stranded_bytes || before.ssd_bytes < step.cap) return false;
+    step.admit = [&](Step::Phase phase) { return observe(samples[phase], phase); };
+    step.commit = [&](const std::function<void()>& publish) {
+        bool live = false;
+        return commit([&] {
+            publish_fresh_at = grow_time_ns();
+            if (!samples[Step::Publish].fresh(publish_fresh_at)) return;
+            publish();
+            live = true;
+        }) && live;
+    };
+    const bool ok = src.grow_one(drive.d.usage.empty() ? nullptr : &drive.d.usage,
+                                 prof_rank.empty() ? nullptr : &prof_rank, gpu, step, why);
+    if (step.fatal) fault(why.c_str());
+    const auto after = src.ram_stats(gpu);
+    if (after.pending_free_bytes || after.stranded_bytes || after.fixed_bytes != before.fixed_bytes ||
+        after.vram_home_bytes != before.vram_home_bytes || after.resident_bytes != before.resident_bytes + step.added ||
+        after.dynamic_bytes != before.dynamic_bytes + step.added ||
+        after.ssd_bytes + step.added != before.ssd_bytes || after.pinned_bytes != before.pinned_bytes + step.added ||
+        after.physical_bytes != before.physical_bytes + (ok ? step.allocated : 0) ||
+        after.ssd_experts + (int64_t) step.count != before.ssd_experts ||
+        after.regions != before.regions + (ok ? 1 : 0) || ok != (step.added != 0) ||
+        (ok && src.places_generation() != step.gen + 1)) fault("after_stats");
+    std::string check;
+    grow_fault_.require(src.check_places(check), "after_places");
+    const auto checked = grow_time_ns();
+    if (ok) {
+        basalt::platform::watch_resident_ram(true, after.resident_bytes);
+        report_expert_tiers();
+    }
+    // Diagnostics only (--exp ram_grow_diag=1): the placed bytes against the file and the experts' list, after the
+    // post check and timed apart (diag_ns); never in a performance run.
+    std::string diag;
+    int64_t diag_ns = 0;
+    if (ok && basalt::core::exp_flag("ram_grow_diag", 0) == 1) {
+        const auto d0 = grow_time_ns();
+        grow_diag_published(step, diag);
+        diag_ns = grow_time_ns() - d0;
+    }
+    std::ostringstream out;
+    out << "reason=" << (ok ? "ok" : why) << " width_mib=" << (width >> 20)
+        << " reserve_mib=" << (reserve_bytes >> 20) << " publish_fresh_at=" << publish_fresh_at
+        << " diag=" << (diag.empty() ? 0 : 1) << " diag_ns=" << diag_ns
+        << " before_resident=" << before.resident_bytes << " resident=" << after.resident_bytes
+        << " before_dynamic=" << before.dynamic_bytes << " dynamic=" << after.dynamic_bytes
+        << " before_physical=" << before.physical_bytes << " physical=" << after.physical_bytes
+        << " fixed=" << before.fixed_bytes << " added_bytes=" << step.added << " alloc_bytes=" << step.allocated
+        << " loaded_experts=" << step.count << " read_bytes=" << step.read << " buffered=" << step.buffered
+        << " before_gen=" << step.gen << " places_gen=" << src.places_generation()
+        << " before_pinned=" << before.pinned_bytes << " pinned=" << after.pinned_bytes
+        << " before_regions=" << before.regions << " regions=" << after.regions << " vram_home=" << after.vram_home_bytes
+        << " stranded=" << after.stranded_bytes << " pending_free=" << after.pending_free_bytes
+        << " ssd_experts=" << after.ssd_experts << " file_reads=" << src.file_reads()
+        << " admission_ns=" << admitted << " join_ns=" << joined - start << " commit_ns=" << settled - joined
+        << " pending_ns=" << applied - settled
+        << " xq_ns=" << drained - applied << " device_ns=" << synced - drained << " drain_ns=" << idle - synced
+        << " sync_ns=" << idle - start << " plan_ns=" << step.plan_ns << " alloc_ns=" << step.alloc_ns
+        << " read_ns=" << step.read_ns << " register_ns=" << step.register_ns << " alias_ns=" << step.alias_ns
+        << " validate_ns=" << step.validate_ns << " publish_ns=" << step.publish_ns
+        << " published_ns=" << step.published_ns << " unregister_ns=" << (int64_t) (step.release_ms[0] * 1e6)
+        << " free_ns=" << (int64_t) (step.release_ms[1] * 1e6)
+        << " post_check_ns=" << checked << " cleanup_ns=" << step.cleanup_ns
+        << " check_ns=" << (ok ? checked - step.published_ns : 0) << " stats_ns=" << grow_time_ns() - checked;
+    int i = 0;
+    for (const auto& s : samples) {
+        out << " nvml_at" << i << "=" << s.nvml_at << " ram_at" << i << "=" << s.ram_at
+            << " commit_at" << i << "=" << s.commit_at << " dxgi_at" << i << "=" << s.dxgi_at
+            << " nvml_free" << i << "=" << s.nvml << " host_free" << i << "=" << s.ram
+            << " commit_free" << i << "=" << s.commit << " commit_limit" << i << "=" << s.limit
+            << " dxgi_free" << i << "=" << s.dxgi << " decided_at" << i << "=" << s.decided_at;
+        ++i;
+    }
+    reply = out.str() + " " + ram_words();
+    return ok;
+} catch (...) {
+    grow_fault_.retire();
+}
+
+// ================================ P8-1 B-1: the background growth ================================
+//
+// Off by default (--exp ram_grow_bg=1: mode A, the worker registers; 2: mode B, the publishing boundary registers),
+// on top of --exp ram_mid_grow=1.  One RAM_MID_GROW ticket spans several boundaries: the first plans the experts
+// and starts a worker (GrowPrep) that allocates, reads (one thread, paced) and, in mode A, registers a region no
+// lookup holds; the boundaries while it runs do nothing; the first safe one after it is ready publishes
+// (FileExpertSource::grow_publish).  The stage A path (decode_grow) is not changed.
+
+namespace {
+using GrowPhase = basalt::core::FileExpertSource::GrowStep::Phase;
+
+// The stage A observation (decode_grow's `observe`) as a function of its inputs only, so the worker can take the
+// registration's sample too.  `homes_reserve`: the source's figure, read on the engine thread.
+bool grow_observe(basalt::core::GrowSample& snap, GrowPhase phase, uint64_t width, uint64_t reserve_bytes,
+                  uint64_t homes_reserve) {
+    using basalt::core::grow_time_ns;
+    std::string why;
+    size_t free = 0, total = 0;
+    snap.nvml_at = grow_time_ns();
+    if (!basalt::core::nvml_device_memory(free, total) || free > total) return false;
+    snap.nvml = free;
+    snap.ram_at = grow_time_ns();
+    basalt::platform::HostMemory host;
+    if (!basalt::platform::host_available_memory(host)) return false;
+    snap.ram = host.available;
+    const uint64_t reserve = basalt::platform::ram_reserve();
+    const uint64_t charge = phase == GrowPhase::Allocate ? reserve_bytes : 0;
+    if (host.pinnable < reserve || host.pinnable - reserve < charge || host.pinnable - reserve - charge < homes_reserve)
+        return false;
+    snap.commit_at = grow_time_ns();
+    if (!basalt::platform::commit_charge(snap.commit, snap.limit)) return false;
+    snap.dxgi_at = grow_time_ns();
+    uint64_t budget = 0, usage = 0;
+    if (!basalt::core::host_nonlocal_memory(budget, usage) || usage > budget ||
+        !basalt::core::host_pin_budget(snap.dxgi, why)) return false;
+    snap.dxgi = std::min(snap.dxgi, budget - usage);
+    const bool guard = basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Ok;
+    snap.decided_at = grow_time_ns();
+    return guard && snap.allows(snap.decided_at, phase == GrowPhase::Allocate, phase == GrowPhase::Publish, width);
+}
+
+}  // namespace
+
+int QfnEngine::decode_grow_bg_mode() const {
+    // P8-1 D-1 / C-4: under DFlash2 the mode GrowSpecCaps::bg_mode gives (A: 1, B: 2); spec=0's rule below is unchanged
+    const basalt::core::GrowSpecCaps spec = decode_grow_spec_caps();
+    if (spec.enabled()) return spec.bg_mode();
+    if (!decode_grow_enabled()) return 0;
+    const int m = (int) basalt::core::exp_flag("ram_grow_bg", 0);
+    return m == 1 || m == 2 ? m : 0;
+}
+
+// The stage A drain (decode_grow's), its timestamps in `t`: joined, settled, applied, drained, synced, idle, checked.
+bool QfnEngine::grow_drain_boundary(bool device_sync, int64_t (&t)[7]) {
+    using basalt::core::grow_time_ns;
+    const auto fault = [&](const char* what) {
+        basalt::log::error("basalt serve", "RAM grow fault: %s", what);
+        grow_fault_.retire();
+    };
+    std::string why;
+    if (drive.d.pool) drive.d.pool->idle_stop();
+    ba_join();
+    basalt::prefill::Gemm::drain_ple_warms();
+    t[0] = grow_time_ns();
+    if (!commit_settle(why) || !ver.wait_commit(why)) fault("commit");
+    t[1] = grow_time_ns();
+    if (!apply_pending(true)) fault("pending");
+    t[2] = grow_time_ns();
+    if (!xq_drain() || ba_job || adapt_failed_ || !pending.empty() || !pending_spare.empty() ||
+        xq_stage || xq_unsettled || !xq.empty() || xq_error != cudaSuccess) fault("adaptive");
+    for (const auto& st : stages) if (st->adapt_live) fault("stage_live");
+    t[3] = grow_time_ns();
+    if (device_sync) {
+        const auto sync = cudaDeviceSynchronize();
+        grow_fault_.require(sync == cudaSuccess, "cudaDeviceSynchronize", (int) sync);
+    }
+    t[4] = grow_time_ns();
+    src.drain_advise();
+    src.wait_free_idle();
+    t[5] = grow_time_ns();
+    if (!src.check_places(why)) fault("before_places");
+    t[6] = grow_time_ns();
+    return true;
+}
+
+// The driver with this engine's parts (created on the first background growth's boundary, the engine thread).
+basalt::core::GrowBgDriver& QfnEngine::grow_bg_driver() {
+    if (grow_bg_) return *grow_bg_;
+    basalt::core::GrowBgHooks h;
+    h.observe = [](basalt::core::GrowSample& s, GrowPhase phase, uint64_t width, uint64_t reserve, uint64_t homes) {
+        return grow_observe(s, phase, width, reserve, homes);
+    };
+    h.drain = [this](bool device_sync, int64_t (&t)[7]) { grow_drain_boundary(device_sync, t); };
+    h.on_gpu = [this](int32_t l, int32_t e) { return expert_on_gpu(l, e); };
+    h.plan = [this](basalt::core::FileExpertSource::GrowPlan& plan, uint64_t width, std::string& why) {
+        // C-1 (--exp ram_grow_bg_guard_swaps=N, off: 0): the N experts the adaptive round would bring to the GPU
+        // first (its own ranking, read only) are left out of the plan, as if the GPU held them already; the
+        // publication still checks the GPU's real residents (h.on_gpu), and the swaps themselves are not touched
+        const size_t n = (size_t) g.n_layers * (size_t) g.n_expert;
+        const double gs = basalt::core::exp_flag("ram_grow_bg_guard_swaps", 0);
+        const size_t want = gs >= 1 && gs <= 4096 ? (size_t) gs : 0;
+        std::vector<uint8_t> guard;
+        size_t ranked = 0, guarded = 0;
+        if (want && drive.d.usage.size() == n && host_res.size() == n && (!xq_across || prof_rank.size() == n)) {
+            std::vector<Swap> swaps;
+            rank_swaps(swaps, xq_across);
+            ranked = swaps.size();
+            guard.assign(n, 0);
+            for (const Swap& s : swaps) {
+                if (guarded >= want) break;
+                const size_t i = (size_t) s.layer * (size_t) g.n_expert + (size_t) s.in;
+                if (i < n && !guard[i]) { guard[i] = 1; ++guarded; }
+            }
+        }
+        const bool ok = src.grow_plan(drive.d.usage.empty() ? nullptr : &drive.d.usage,
+                                      prof_rank.empty() ? nullptr : &prof_rank,
+                                      [this, &guard](int32_t l, int32_t e) {
+                                          const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                                          return expert_on_gpu(l, e) || (i < guard.size() && guard[i]);
+                                      },
+                                      width, plan, why);
+        if (ok && basalt::core::exp_flag("ram_grow_diag", 0) == 1) {   // P8-1 D-2: the plan, for RAM_GROW_SWAPS
+            diag_plan_mask_.assign(n, 0);
+            for (const auto& it : plan.items) {
+                const size_t i = (size_t) it.layer * (size_t) g.n_expert + (size_t) it.expert;
+                if (i < n) diag_plan_mask_[i] = 1;
+            }
+            diag_plan_ns_ = basalt::core::grow_time_ns();
+            diag_plan_swapped0_ = xq_swapped;
+            diag_plan_n_ = (int) plan.items.size();
+            diag_plan_hits_ = diag_plan_rounds_ = 0;
+        }
+        if (want)
+            basalt::log::raw("RAM_GROW_GUARD want=%llu ranked=%llu guarded=%llu planned=%llu ok=%d across=%d\n",
+                             (unsigned long long) want, (unsigned long long) ranked, (unsigned long long) guarded,
+                             (unsigned long long) plan.items.size(), ok ? 1 : 0, xq_across ? 1 : 0);
+        return ok;
+    };
+    h.published = [this](const basalt::core::FileExpertSource::GrowStep& step, std::string& diag, int64_t& diag_ns) {
+        basalt::platform::watch_resident_ram(true, src.elastic_resident_bytes());
+        report_expert_tiers();
+        if (basalt::core::exp_flag("ram_grow_diag", 0) == 1) {
+            const auto d0 = basalt::core::grow_time_ns();
+            grow_diag_published(step, diag);
+            diag_ns = basalt::core::grow_time_ns() - d0;
+        }
+    };
+    h.fault = [this](const char* what) {
+        basalt::log::error("basalt serve", "RAM grow fault: %s", what);
+        std::fprintf(stderr, "RAM_GROW_FAULT stage=bg_%s code=0\n", what);
+        std::fflush(stderr);
+        grow_fault_.retire();
+    };
+    h.log = [](const std::string& line) { basalt::log::raw("%s\n", line.c_str()); };
+    h.ram_words = [this] { return ram_words(); };
+    if (basalt::core::exp_flag("ram_grow_diag", 0) == 1) {
+        // B-2: the unpublished region is watched from its allocation (routed entries and full place scans)
+        auto& gd = basalt::core::grow_diag();
+        gd.start(g.n_layers, g.n_expert);
+        h.unpub = &gd.unpub;
+        h.scan = [this](uintptr_t h0, uintptr_t h1, uintptr_t d0, uintptr_t d1) {
+            return basalt::core::grow_diag_places_in(src, g.n_layers, g.n_expert, h0, h1, d0, d1);
+        };
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); dev = 0; }
+    h.device = dev;
+    grow_bg_ = std::make_unique<basalt::core::GrowBgDriver>(src, std::move(h));
+    return *grow_bg_;
+}
+
+// A held background growth goes back (a RAM or VRAM command's priority, the engine's end): the driver cancels, joins
+// and gives it back, or retires the process (a Fatal preparation, a failed give-back, books that disagree).
+void QfnEngine::decode_grow_bg_drop(const char* why) {
+    if (!grow_bg_ || !grow_bg_->active()) return;
+    try {
+        grow_bg_->drop(why);
+    } catch (...) {
+        grow_fault_.retire();
+    }
+}
+
+int QfnEngine::decode_grow_bg(uint64_t ticket, uint64_t width, const basalt::core::GrowCommit& commit,
+                              std::string& reply, bool cancel, bool safe) try {
+    const int mode = decode_grow_bg_mode();
+    if (!mode && !cancel && !grow_bg_) { reply = "reason=not_ready"; return -1; }
+    // P8-1 D-1: under DFlash2 a ticket of 64 MiB only (128 and 256 stay with spec=0); never started, nothing held
+    if (!cancel && !decode_grow_enabled() && decode_grow_spec_enabled() &&
+        (width % (1ull << 20) || !basalt::core::GrowSpecCaps::width_ok(width >> 20)) &&
+        !(grow_bg_ && grow_bg_->active())) {
+        reply = "reason=width";
+        return -1;
+    }
+    auto& d = grow_bg_driver();
+    bool can_start = decode_grow_any() && reading_.empty() && !ov_active && !adapt_failed_;
+    for (const auto& p : pf_parts) if (!p.lent.empty()) can_start = false;
+    basalt::core::GrowBgParams prm;
+    const double gap = basalt::core::exp_flag("ram_grow_bg_gap_us", 2000);
+    const double cap = basalt::core::exp_flag("ram_grow_bg_cap_mibs", 1024);
+    const double delay = basalt::core::exp_flag("ram_grow_bg_publish_delay_ms", 0);
+    prm.pace.gap_us = gap >= 0 && gap <= 50000 ? (uint32_t) gap : 2000;
+    prm.pace.cap_bps = cap >= 0 && cap <= 65536 ? (uint64_t) cap << 20 : 1ull << 30;
+    prm.publish_delay_ns = delay > 0 && delay <= 5000 ? (int64_t) (delay * 1e6) : 0;
+    const double use = basalt::core::exp_flag("ram_grow_bg_min_use_pct", 0);   // C-1: off by default
+    prm.min_use_permille = use >= 1 && use <= 90 ? (uint32_t) (use * 10.0 + 0.5) : 0;
+    return d.step(ticket, width, mode ? mode : 1, prm, commit, reply, cancel, safe, can_start);
+} catch (...) {
+    grow_fault_.retire();
+}
+
+// Diagnostics (--exp ram_grow_diag=1): the grown experts' bytes against an independent read of the file, their list
+// (layer, expert, file offset, size, CRC-32 of the region's bytes) and the start of their hit counters.  Addresses are
+// kept in memory to classify later hits; none is printed.
+void QfnEngine::grow_diag_published(const basalt::core::FileExpertSource::GrowStep& step, std::string& reply) {
+    auto& gd = basalt::core::grow_diag();
+    gd.start(g.n_layers, g.n_expert);
+    std::vector<uint32_t> crc_mem, crc_file;
+    uint64_t mismatched = 0;
+    std::string err;
+    const bool read = src.grown_bytes_match(step, crc_mem, crc_file, mismatched, err);
+    uint64_t bytes = 0;
+    uint32_t list_crc = 0;
+    std::ostringstream items;
+    for (size_t i = 0; i < step.placed.size(); ++i) {
+        const auto& p = step.placed[i];
+        bytes += p.bytes;
+        const uint32_t c = i < crc_mem.size() ? crc_mem[i] : 0;
+        list_crc = basalt::core::grow_crc32((const uint8_t*) &c, sizeof c, list_crc);
+        items << (i ? ";" : "") << p.layer << "." << p.expert << "." << p.file_off << "." << p.bytes << "." << c;
+    }
+    const bool equal = read && mismatched == 0 && crc_mem == crc_file && crc_mem.size() == step.placed.size();
+    basalt::core::GrowDiag::Range range;
+    range.host0 = (uintptr_t) step.host;
+    range.host1 = (uintptr_t) step.host + (uintptr_t) step.allocated;
+    range.dev0 = (uintptr_t) step.device;
+    range.dev1 = (uintptr_t) step.device + (uintptr_t) step.allocated;
+    range.ticket = gd.ranges.size() + 1;
+    gd.ranges.push_back(range);
+    for (const auto& p : step.placed) {
+        const size_t idx = (size_t) p.layer * (size_t) g.n_expert + (size_t) p.expert;
+        gd.tracked[idx] = 1;
+        gd.range_of[idx] = (int32_t) (gd.ranges.size() - 1);
+    }
+    basalt::log::raw("RAM_GROW_DIAG region=%llu places_gen=%llu experts=%llu bytes=%llu read_ok=%d mismatched=%llu "
+                     "bytes_equal=%d list_crc=%u err=%s\n",
+                     (unsigned long long) range.ticket, (unsigned long long) src.places_generation(),
+                     (unsigned long long) step.placed.size(), (unsigned long long) bytes, read ? 1 : 0,
+                     (unsigned long long) mismatched, equal ? 1 : 0, list_crc, err.empty() ? "-" : err.c_str());
+    basalt::log::raw("RAM_GROW_DIAG_EXPERTS region=%llu list=%s\n", (unsigned long long) range.ticket,
+                     items.str().c_str());
+    reply = equal ? "1" : "0";
+}
+
+// Diagnostics: at a request's end (bdone) or after a RAM change (shrink / change), the grown experts' hits since the
+// diagnostics started, by tier and by where the served address lay, and where they are now.
+void QfnEngine::decode_grow_diag(const char* when) {
+    auto& gd = basalt::core::grow_diag();
+    if (!gd.on || srcp != &src) return;
+    if (std::strcmp(when, "bdone") == 0) ba_join();   // the adaptive copies settle before the places are read
+    for (auto& r : gd.ranges)
+        if (r.live && !src.dyn_region_live((const uint8_t*) r.host0)) r.live = false;
+    uint64_t tracked = 0, routed = 0, vram = 0, bus = 0, cpu = 0, bus_region = 0, cpu_region = 0, stale = 0;
+    uint64_t hit_experts = 0, vram_experts = 0, on_gpu = 0, in_region = 0, released = 0, refs_released = 0;
+    uint64_t routed_all = 0;
+    for (size_t idx = 0; idx < gd.routed.size(); ++idx) {
+        routed_all += gd.routed[idx];
+        if (!gd.tracked[idx]) continue;
+        ++tracked;
+        const int32_t l = (int32_t) (idx / (size_t) g.n_expert), e = (int32_t) (idx % (size_t) g.n_expert);
+        routed += gd.routed[idx];
+        vram += gd.vram[idx];
+        bus += gd.bus[idx];
+        cpu += gd.cpu[idx];
+        bus_region += gd.bus_region[idx];
+        cpu_region += gd.cpu_region[idx];
+        stale += gd.stale[idx];
+        hit_experts += gd.bus_region[idx] + gd.cpu_region[idx] > 0;
+        vram_experts += gd.vram[idx] > 0;
+        on_gpu += expert_on_gpu(l, e);
+        const uintptr_t h = (uintptr_t) src.resident_blob(l, e), d = (uintptr_t) src.device_alias(l, e);
+        const int rh = h ? gd.find(h, false) : -1, rd = d ? gd.find(d, true) : -1;
+        const int r = gd.range_of[idx];
+        const bool live = r >= 0 && gd.ranges[(size_t) r].live;
+        in_region += live && rh == r;
+        released += r >= 0 && !gd.ranges[(size_t) r].live;
+        refs_released += (rh >= 0 && !gd.ranges[(size_t) rh].live) || (rd >= 0 && !gd.ranges[(size_t) rd].live);
+    }
+    uint64_t live_ranges = 0;
+    for (const auto& r : gd.ranges) live_ranges += r.live;
+    // a request's end is not drained: only after a RAM change (drained, quiet) are the places checked here
+    std::string check;
+    const int places = std::strcmp(when, "bdone") == 0 ? -1 : (src.check_places(check) ? 1 : 0);
+    basalt::log::raw("RAM_GROW_DIAG_HITS when=%s regions=%llu live_regions=%llu tracked=%llu routed=%llu vram=%llu "
+                     "bus=%llu cpu=%llu bus_region=%llu cpu_region=%llu region_hits=%llu stale_hits=%llu "
+                     "hit_experts=%llu vram_experts=%llu on_gpu_now=%llu in_region_now=%llu released_experts=%llu "
+                     "refs_to_released=%llu routed_all=%llu check_places=%d places_gen=%llu\n",
+                     when, (unsigned long long) gd.ranges.size(), (unsigned long long) live_ranges,
+                     (unsigned long long) tracked, (unsigned long long) routed, (unsigned long long) vram,
+                     (unsigned long long) bus, (unsigned long long) cpu, (unsigned long long) bus_region,
+                     (unsigned long long) cpu_region, (unsigned long long) (bus_region + cpu_region),
+                     (unsigned long long) stale, (unsigned long long) hit_experts, (unsigned long long) vram_experts,
+                     (unsigned long long) on_gpu, (unsigned long long) in_region, (unsigned long long) released,
+                     (unsigned long long) refs_released, (unsigned long long) routed_all, places,
+                     (unsigned long long) src.places_generation());
 }
 
 // RAM [budget_mib], between requests: the RAM tier grows (hottest experts the SSD serves, a region of at most
@@ -504,15 +1072,25 @@ bool QfnEngine::ram_command(int64_t budget_mib, std::string& reply, std::string&
         return false;
     }
     if (budget_mib >= 0 || reclaim_cache_mib > 0) {
+        decode_grow_bg_drop("ram_priority");   // P8-1 B-1: a RAM change goes first; the preparation is given back
         for (const PfPart& p : pf_parts)
             if (!p.lent.empty()) { e = "RAM: a prompt's loan is still out"; return false; }
         // nothing reads the places while they change: the adaptive copies, the verifier's commit, the swaps in flight,
         // the GPU (it reads the registered regions through their aliases) and the read-ahead worker
         ba_join();
-        if (!ver.wait_commit(e)) return false;
-        if (!apply_pending(true) || !xq_drain()) { e = "RAM: an adaptive swap failed"; return false; }
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            e = std::string("RAM: ") + cudaGetErrorString(cudaGetLastError());
+        if (!ver.wait_commit(e)) {
+            if (decode_grow_any()) grow_fault_.retire();
+            return false;
+        }
+        if (!apply_pending(true) || !xq_drain()) {
+            if (decode_grow_any()) grow_fault_.retire();
+            e = "RAM: an adaptive swap failed";
+            return false;
+        }
+        const auto sync = cudaDeviceSynchronize();
+        if (sync != cudaSuccess) {
+            e = std::string("RAM: ") + cudaGetErrorString(sync);
+            if (decode_grow_any()) grow_fault_.retire();
             return false;
         }
         src.drain_advise();
@@ -551,12 +1129,15 @@ bool QfnEngine::ram_command(int64_t budget_mib, std::string& reply, std::string&
         }
         std::string why;
         if (!src.check_places(why)) {   // never expected: a broken place would read freed memory
+            if (decode_grow_any()) grow_fault_.retire();
             e = "RAM: the places are inconsistent after the change: " + why;
             basalt::log::error("basalt serve", "%s", e.c_str());
             return false;
         }
         basalt::platform::watch_resident_ram(true, src.elastic_resident_bytes());
         if (res.operation != "noop") report_expert_tiers();
+        // diagnostics only: which grown experts this change took back (the places are consistent and quiet here)
+        if (res.operation != "noop") decode_grow_diag(res.operation == "shrink" ? "shrink" : "change");
     } else {
         res.operation = "query";
         res.before_bytes = res.after_bytes = src.elastic_resident_bytes();

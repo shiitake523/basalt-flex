@@ -82,7 +82,12 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         o.ram_elastic_region_mib = std::clamp<long long>(std::atoll(args.next("--ram-elastic-region-mib")), 16, 4096);
     else if (a == "--prefill-until") o.prefill_until = std::atoll(args.next("--prefill-until"));
     else if (a == "--dump-final-r") o.dump_final_r = args.next("--dump-final-r");
-    else if (a == "--spec") { o.spec = std::atoi(args.next("--spec")); o.spec_given = true; }
+    else if (a == "--spec") {
+        const char* value = args.next("--spec");
+        o.explicit_spec_zero = !o.spec_given && std::string(value) == "0";
+        o.spec = std::atoi(value);
+        o.spec_given = true;
+    }
     else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
     else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(args.next("--spec-corrupt"));
     else if (a == "--mtp-window") o.mtp_window = std::atoll(args.next("--mtp-window"));

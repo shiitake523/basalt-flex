@@ -23,6 +23,8 @@
 #include "basalt/core/conversation_memory.hpp"
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/ram_grow_bg_driver.hpp"
+#include "basalt/core/grow_caps.hpp"
 #include "basalt/core/pinned.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -314,6 +316,11 @@ private:
     bool xq_saturated{};
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
     int64_t xq_swapped{};
+    // P8-1 D-2 diagnostics (--exp ram_grow_diag=1 only, never read by a decision): the last growth plan's experts, and
+    // what the adaptive rounds since it swapped to the GPU (RAM_GROW_SWAPS)
+    std::vector<uint8_t> diag_plan_mask_;
+    int64_t diag_plan_ns_ = 0, diag_plan_swapped0_ = 0;
+    int diag_plan_n_ = 0, diag_plan_hits_ = 0, diag_plan_rounds_ = 0;
     int64_t xq_noplace{};
     // The landed words (Verifier::landed_words): a round's incoming copies are queued in layer order, each layer's
     // followed by a 4-byte copy of the round's number into the layer's word.  The copies' sources are a pinned
@@ -503,6 +510,35 @@ private:
     bool asleep_ = false;
     bool expert_fatal_ = false;
     std::string ram_words();
+    // P8-1: the deferred frees' end told to the server (RAM_FREE), by the main thread between windows and requests
+    std::string ram_free_note(bool& waiting);
+    basalt::core::FreeNoteMark free_note_;   // P8-1: the worker's counts at the last RAM_FREE line
+    bool decode_grow_enabled() const;
+    // P8-1 D-1 (--exp ram_mid_grow_spec=1, off by default): the background growth (mode A or B, 64 MiB only) under
+    // DFlash2 with one slot on one GPU; never with MTP, the suffix drafter, a pipeline or a peer.  decode_grow_enabled
+    // (spec=0) is left as it was: the two exclude each other (df_on).  The facts: decode_grow_spec_caps.
+    basalt::core::GrowSpecCaps decode_grow_spec_caps() const;
+    bool decode_grow_spec_enabled() const { return decode_grow_spec_caps().enabled(); }
+    bool decode_grow_any() const { return decode_grow_enabled() || decode_grow_spec_enabled(); }
+    // the round's drafts read back (solo_draft_block's take, then its stream queried clean): cleared as every window
+    // begins (QfnSession::decode_window), so a batch window or a failed draft never leaves it set
+    bool spec_taken_ = false;
+    bool decode_grow_settled();
+    bool decode_grow(uint64_t width, const basalt::core::GrowCommit& commit, std::string& reply);
+    void decode_grow_diag(const char* when);
+    void grow_diag_published(const basalt::core::FileExpertSource::GrowStep& step, std::string& reply);
+    basalt::core::GrowFault grow_fault_;
+    // P8-1 B-1/B-2: one background growth at a time (decode_grow_bg; memory.cpp; the state machine is
+    // basalt::core::GrowBgDriver)
+    std::unique_ptr<basalt::core::GrowBgDriver> grow_bg_;
+    basalt::core::GrowBgDriver& grow_bg_driver();
+    int decode_grow_bg_mode() const;
+    int decode_grow_bg(uint64_t ticket, uint64_t width, const basalt::core::GrowCommit& commit, std::string& reply,
+                       bool cancel, bool safe);
+    /// Cancels and gives back a background growth (a RAM or VRAM command's priority, an unload, the engine's end):
+    /// waits for its worker; a Fatal one or a failed give-back retires the process.
+    void decode_grow_bg_drop(const char* why);
+    bool grow_drain_boundary(bool device_sync, int64_t (&t)[7]);
     bool expert_on_gpu(int32_t l, int32_t ex) const;
     int64_t cache_floor_slots();
     int64_t kv_ceiling();

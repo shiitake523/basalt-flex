@@ -1,0 +1,5 @@
+execute_process(COMMAND "${PROGRAM}" "${FAULT}" RESULT_VARIABLE rc OUTPUT_VARIABLE trace TIMEOUT 15)
+message(STATUS "${FAULT} exit=${rc} ${trace}")
+if(NOT "${rc}" STREQUAL "86" OR NOT trace MATCHES "armed cleanup trap" OR trace MATCHES "UNSAFE")
+  message(FATAL_ERROR "Expected immediate retirement without unregister, free or reuse")
+endif()

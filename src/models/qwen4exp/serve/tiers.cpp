@@ -492,6 +492,24 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
         else ++ba_ssd_swaps;
     }
     xq_noplace += (int64_t) n_noplace;
+    // P8-1 D-2 diagnostics (--exp ram_grow_diag=1 only): the rounds within 2 s of a growth plan, and how many of the
+    // plan's experts they bring to the GPU (the publication leaves those out: skipped_gpu)
+    if (!diag_plan_mask_.empty() && !xq.empty()) {
+        const int64_t since = basalt::core::grow_time_ns() - diag_plan_ns_;
+        if (since >= 0 && since < 2000000000LL) {
+            int hits = 0;
+            for (const XSwap& x : xq) {
+                const size_t i = (size_t) x.layer * g.n_expert + (size_t) x.in;
+                if (i < diag_plan_mask_.size() && diag_plan_mask_[i]) { ++hits; diag_plan_mask_[i] = 0; }
+            }
+            diag_plan_hits_ += hits;
+            ++diag_plan_rounds_;
+            basalt::log::raw("RAM_GROW_SWAPS since_ms=%.1f round=%d swapped=%zu ranked=%zu cap=%zu saturated=%d "
+                             "planned=%d planned_hits=%d planned_hits_total=%d swapped_since_plan=%lld\n",
+                             since / 1e6, diag_plan_rounds_, xq.size(), n_ranked, cap, xq_saturated ? 1 : 0,
+                             diag_plan_n_, hits, diag_plan_hits_, (long long) (xq_swapped - diag_plan_swapped0_));
+        }
+    }
     if (!xq.empty()) {
         xq_error = cudaEventRecord(adapt_ev, adapt_stream);
         if (xq_error != cudaSuccess) {

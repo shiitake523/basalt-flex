@@ -32,6 +32,7 @@
 
 #include "phase_sampling.hpp"
 #include "ram_mid.hpp"
+#include "ram_mid_grow.hpp"
 
 #include <cuda_runtime.h>
 
@@ -173,6 +174,9 @@ public:
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
     virtual bool park_idle_engine(std::string& e) = 0;
     virtual void kv_ceiling_note() {}   // a model with an elastic KV sends its ceiling again when it moves
+    /// P8-1: writes the model's `RAM_FREE` line when its deferred RAM frees ended since the last one (main thread,
+    /// between windows and between requests only); true while frees are still in flight.
+    virtual bool ram_free_note() { return false; }
     // ---- the console's figures (console_stats.hpp), once the server sends STATS
     ConsoleStats stats{};
     /// The model's expert counts so far (none for a dense model).
@@ -220,7 +224,12 @@ public:
     void apply_pending_ram_mid(bool mid_decode);
     /// A batch round's end (batch_round.cpp): RAM_MID applied when the round ran one decoding slot alone.
     void ram_mid_at_round_end(const std::vector<int>& act, bool any_reading);
+    int grow_round_path_ = 0;   ///< P8-1 D-2 diagnostics: 1 the lone loop (batch_cap <= 0), 2 a batch round's groups
     RamMidLatch ram_mid_{};   ///< the reader thread latches, the command thread applies
+    GrowLatch grow_;
+    uint64_t request_epoch_{}, slot_epoch_{};
+    bool grow_text_{};
+    void apply_grow(int b, bool safe);
     /// --trace-gap-ms: a judged window gap of REC.gap_ms or more requests a flight-recorder dump, at most once a
     /// minute (commands.cpp).  An excluded window (cold: expert loads) never dumps, the same ones on_window does
     /// not judge.  Safe from any thread that runs rounds.
@@ -371,6 +380,16 @@ public:
     // ---- the slots: the slots of the batch windows
     struct BSlot {
         bool active = false, stop = false;
+        uint64_t grow_request{}, grow_slot{};
+        bool grow_emitted{}, grow_announced{};
+        bool grow_spec_ok{};           ///< P8-1 D-1: this round's DFlash2 drafts were read back (slot_window_end)
+        /// P8-1 D-2 diagnostics (printed only with --exp ram_grow_diag=1; never read by a decision): what the window's
+        /// emit judgement saw, as slot_window_emit evaluated it
+        struct GrowSeen {
+            int8_t set = 0, plain = 0, spec_win = 0, spec = 0, solo = 0, drafting = 0, from_sfx = 0, fin = 0, cold = 0;
+            int T = 0, kept = 0;
+            int64_t windows = 0;
+        } grow_seen{};
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
         int64_t p = 0;                 ///< its position
         int64_t produced = 0, max_new = 0;
@@ -541,6 +560,7 @@ public:
     // (up to kAdmitHoldMs) instead of running between the two admissions
     bool admit_hold{};
     static constexpr int kAdmitHoldMs = 20;
+    static constexpr int kFreeNoteMs = 50;   // P8-1: between requests, how often deferred RAM frees are looked at
     // a slot's conversation held in RAM (`hold_slot`) while its KV cells back the request that continues it, when the
     // two do not fit side by side; copy_from_slot restores from it
     struct SlotHeld {

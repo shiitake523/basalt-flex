@@ -16,6 +16,7 @@
 #pragma once
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/free_note.hpp"
 #include "basalt/core/hit_hook.hpp"
 #include "basalt/core/model_file.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -130,6 +131,7 @@ struct DynHostOps {
     bool (*host_unregister)(void* p) = nullptr;
     /// Tests only: called on a region's bytes after its reads; false makes the read fail (nullptr: not called).
     bool (*after_read)(const uint8_t* host, uint64_t bytes) = nullptr;
+    bool (*read_for_test)(uint8_t* dst, uint64_t off, uint64_t bytes) = nullptr;
 };
 void set_dyn_host_ops(const DynHostOps* ops);
 /// The host calls in use now.
@@ -145,6 +147,8 @@ bool dyn_region_pin(HomeRegion& r, std::string& err);
 DynState dyn_region_release(HomeRegion& r, double* phase_ms = nullptr);
 /// Bytes a region in this state still holds (0 once Released).
 uint64_t dyn_region_held(const HomeRegion& r);
+/// Whether the host calls in use are the real ones (no test injection): a failed real registration is uncertain.
+bool dyn_ops_real();
 /// The region holding the `bytes` at `off`, or -1.
 int home_region_find(const std::vector<HomeRegion>& regions, uint64_t off, uint64_t bytes);
 /// Whether any expert's place lies in the region.
@@ -444,6 +448,9 @@ public:
     void wait_free_idle();
     /// Bytes handed to the free worker and not freed yet.
     uint64_t pending_free_bytes() const;
+    /// P8-1: the free worker's finished count (freed + failed), failed count and the bytes still in flight, read under
+    /// its lock (no walk of the regions: cheap enough for every decode window).  All 0 without a worker.
+    FreeProgress free_progress() const;
     /// The copy the load made: the complement and the top-up region (never given back by a shrink).
     uint64_t fixed_resident_bytes() const { return complement_bytes_ + top_bytes_; }
     /// The Live dynamic regions' bytes.
@@ -468,8 +475,66 @@ public:
         uint64_t pending_free_bytes = 0;     ///< deferred free: handed to the worker, not freed yet (in physical_bytes)
         int64_t async_frees = 0;             ///< deferred free: regions the worker freed so far
         double async_free_last_ms = 0, async_free_max_ms = 0;   ///< the worker's free time per region
+        /// P8-1: the free worker's counts, monotonic for the process: regions queued, finished (freed + failed) and
+        /// failed; steady_clock ns of the last queueing and the last finish (0: none); and the reading's number, taken
+        /// under the worker's lock with the figures above, so of two readings the later one has the larger number.
+        int64_t free_queued = 0, free_done = 0, free_failed = 0, free_seq = 0;
+        uint64_t free_last_queued_ns = 0, free_last_done_ns = 0;
     };
     RamStats ram_stats(const std::function<bool(int32_t, int32_t)>& on_gpu) const;
+
+    // A single drained decode boundary. The caller serializes publication with cancellation.
+    struct GrowStep {
+        /// The growth's width: 64, 128 or 256 MiB only (anything else is refused as "width").
+        uint64_t cap = 64ull << 20;
+        enum Phase { Allocate, Register, Publish };
+        std::function<bool(Phase)> admit;
+        std::function<bool(const std::function<void()>&)> commit;
+        uint64_t gen = 0, added = 0, allocated = 0, read = 0, count = 0;
+        int64_t plan_ns = 0, alloc_ns = 0, read_ns = 0, register_ns = 0, alias_ns = 0;
+        int64_t validate_ns = 0, publish_ns = 0, published_ns = 0, cleanup_ns = 0;
+        double release_ms[2]{};
+        bool buffered = false, fatal = false;
+        /// P8-1 B-1 (grow_publish): the experts the plan held, and those left out because they moved meanwhile.
+        uint64_t planned = 0, skipped = 0;
+        /// P8-1 B-2: why they were left out (a RAM place meanwhile, the GPU holds it), and the bytes of the experts
+        /// published (the rest of the region stays unused).
+        uint64_t skipped_ram = 0, skipped_gpu = 0, kept_bytes = 0;
+        /// After a publication: what it placed (file range, offset in the region) and the region's two views.
+        struct Placed { int32_t layer, expert; uint64_t file_off, bytes, at; };
+        std::vector<Placed> placed;
+        const uint8_t* host = nullptr;
+        const uint8_t* device = nullptr;
+    };
+    bool grow_one(const std::vector<float>* usage, const std::vector<int32_t>* rank,
+                  const std::function<bool(int32_t, int32_t)>& on_gpu, GrowStep& step, std::string& err);
+    /// P8-1 B-1: the background growth in two steps around a preparation the caller runs off the engine thread.
+    /// grow_plan (a quiet boundary) picks the experts as grow_one does and snapshots the layout generation; the
+    /// region is then allocated, read and maybe registered elsewhere; grow_publish (a later quiet boundary) checks
+    /// the layout generation, checks each planned expert again (still on no tier: no RAM place, not on the GPU),
+    /// leaves out those that moved, and publishes the rest.  Nothing is published when none is left ("all_moved").
+    struct GrowPlan {
+        struct Item { size_t index; int32_t layer, expert; uint64_t at, file, size; };
+        std::vector<Item> items;
+        uint64_t cap = 0, bytes = 0, base = 0, layout_gen = 0, places_gen = 0, read = 0;
+        std::string path;
+    };
+    bool grow_plan(const std::vector<float>* usage, const std::vector<int32_t>* rank,
+                   const std::function<bool(int32_t, int32_t)>& on_gpu, uint64_t cap, GrowPlan& plan,
+                   std::string& err) const;
+    /// `region`: allocated, read and registered with its device alias.  On success it is the source's (its arena
+    /// is cleared here); otherwise it stays the caller's.  `step.admit(Publish)` and `step.commit` as in grow_one.
+    bool grow_publish(const GrowPlan& plan, detail::HomeRegion& region,
+                      const std::function<bool(int32_t, int32_t)>& on_gpu, GrowStep& step, std::string& err);
+    /// Advanced by the structural changes only (the RAM tier's size, the VRAM homes, load and close), not by the
+    /// adaptive swaps that places_generation also counts.
+    uint64_t layout_generation() const { return layout_gen_; }
+    /// Diagnostics: each placed expert's bytes in the region against an independent read of the model file (C stdio,
+    /// not the Loader). `crc_mem` / `crc_file` get the CRC-32 of each; `mismatched` the experts whose bytes differ.
+    bool grown_bytes_match(const GrowStep& step, std::vector<uint32_t>& crc_mem, std::vector<uint32_t>& crc_file,
+                           uint64_t& mismatched, std::string& err) const;
+    /// Whether a live dynamic region starts at `host` (diagnostics: a released region is gone from the table).
+    bool dyn_region_live(const uint8_t* host) const;
     /// A stepped shrink's target now: `target`, but no more than `step` below `now` (a step of 0, or a target at or
     /// above `now`, leaves it as asked).  The shrink gives back whole regions until it is at or below this.
     static uint64_t ram_step_target(uint64_t now, uint64_t target, uint64_t step) {
@@ -545,6 +610,11 @@ public:
     int64_t reads() const override { return reads_; }
 
 private:
+    friend struct RamGrowFixture;
+    struct Cand { int32_t layer, expert; float use; int32_t rank; };
+    std::vector<Cand> growth_candidates(const std::vector<float>* usage, const std::vector<int32_t>* rank,
+                                        const std::function<bool(int32_t, int32_t)>& on_gpu) const;
+    struct PreparedRegion;
     struct AdviseWorker;
     mutable std::unique_ptr<AdviseWorker> advise_worker_;
     struct FreeWorker;
@@ -642,6 +712,8 @@ private:
     uint64_t xstage_blob_ = 0;
     int64_t exchanges_ = 0;
     uint64_t places_gen_ = 0;   ///< places_generation
+    uint64_t layout_gen_ = 0;   ///< layout_generation
+    bool grow_quiet() const;
     int64_t spares_want_ = 0;
     std::vector<std::pair<uint64_t, uint64_t>> spare_free_;   // (offset, bytes) of free places
     std::atomic<int64_t> file_reads_{0};

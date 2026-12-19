@@ -373,7 +373,8 @@ bool QfnEngine::expert_command(const basalt::model::ExpertChange& c, std::string
         return true;
     }
 
-    // Drain any in-flight GPU / adaptive / commit work before invalidating states and freeing workspaces.
+    // Drain any in-flight GPU / adaptive / commit / background growth work before invalidating states and freeing workspaces.
+    decode_grow_bg_drop("expert_switch");
     ba_join();
     basalt::prefill::Gemm::drain_ple_warms();
     solo_leave(e);
@@ -437,6 +438,10 @@ bool QfnEngine::expert_command(const basalt::model::ExpertChange& c, std::string
 }
 
 QfnEngine::~QfnEngine() {
+    // P8-1 B-1/B-2: a background growth's worker stops and its region goes back first, through the one way out (a
+    // Fatal preparation or a failed give-back retires the process instead)
+    decode_grow_bg_drop("shutdown");
+    grow_bg_.reset();
     basalt::prefill::Gemm::stop_ple_warms();   // P7-N2-4R-2A: no warm outlives the engine
     ba_join();
     {
@@ -524,7 +529,9 @@ std::string QfnEngine::info_words() {
                   // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read
                   (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0)
                                              : basalt::kernels::cpu::expert_layout().total) >> 20));
-    return std::string(line) + ram_words() + " " + basalt::prefill::Gemm::ple_warm_info();
+    return std::string(line) + ram_words() + (decode_grow_enabled() ? "ram_mid_grow=1 " : "") +
+           (decode_grow_spec_enabled() ? "ram_mid_grow_spec=1 " : "") +
+           " " + basalt::prefill::Gemm::ple_warm_info();
 }
 
 // P7-N2-4R-2A: the prompt path's transient memory (warm_gate.hpp) as an INFO line the server keeps for /v1/status

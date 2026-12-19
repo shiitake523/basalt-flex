@@ -96,6 +96,7 @@ const int32_t* QfnSession::batch_draw(const basalt::model::BatchView& v, int i, 
 Result QfnSession::decode_window(const basalt::model::DecodeRequest& r) {
     QfnSession* self = this;
     std::string err;
+    e_.spec_taken_ = false;   // P8-1 D-1: only this window's own read-back may set it (solo_draft_block)
     // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
     if (solo_win_) return e_.solo_window(b_, r);
@@ -357,6 +358,8 @@ uint64_t QfnSession::prompt_room_wanted(int64_t tokens) { return e_.read_room_wa
 void QfnSession::kv_room_take() { e_.room_take(); }
 
 int64_t QfnSession::kv_ceiling() { return e_.kv_ceiling(); }
+
+std::string QfnSession::ram_free_note(bool& waiting) { return e_.ram_free_note(waiting); }
 
 size_t QfnSession::running_bytes() const { return e_.running_bytes(b_); }
 

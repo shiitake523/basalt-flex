@@ -371,6 +371,87 @@ class Api(unittest.TestCase):
             self.assertEqual(choice["message"]["content"], "ok, done.")
             self.check_entries("ok, done.", choice["logprobs"]["content"], 2 + i)
 
+    # P8-1 B-3: /v1/completions takes OpenAI's legacy `logprobs` (the alternatives per token) and gives Basalt's ids
+    def completion(self, body, stream=False, status=200):
+        body = {"model": "basalt", "prompt": "hi", "max_tokens": 64, "stream": stream, **body}
+        req = urllib.request.Request(self.base + "/v1/completions", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                raw = r.read().decode()
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, status)
+            return json.loads(e.read().decode())
+        self.assertEqual(status, 200)
+        if not stream:
+            return json.loads(raw)
+        return [json.loads(l[6:]) for l in raw.splitlines() if l.startswith("data: {")]
+
+    def check_completion(self, text, part, top):
+        self.assertEqual("".join(part["tokens"]), text)
+        n = len(part["tokens"])
+        self.assertTrue(n > 0)
+        for k in ("token_logprobs", "top_logprobs", "token_ids", "top_ids"):
+            self.assertEqual(len(part[k]), n, k)
+        self.assertNotIn("text_offset", part)
+        for tok, lp, alts, tid, ids in zip(part["tokens"], part["token_logprobs"], part["top_logprobs"],
+                                           part["token_ids"], part["top_ids"]):
+            self.assertEqual(lp, -0.25)
+            self.assertIsInstance(tid, int)
+            self.assertEqual(len(ids), top)
+            self.assertLessEqual(len(alts), top)          # texts may coincide; the ids never do
+            if top:
+                self.assertEqual(ids[0][0], tid)
+                self.assertEqual(ids[0][1], -0.25)
+                self.assertEqual(alts[tok], -0.25)
+
+    def test_completions_logprobs(self):
+        self.start(0)
+        plain = self.completion({})
+        self.assertNotIn("logprobs", plain["choices"][0])   # not asked: the reply is as before
+        for top in (0, 3):
+            r = self.completion({"logprobs": top})
+            ch = r["choices"][0]
+            self.assertEqual(ch["text"], plain["choices"][0]["text"])
+            self.check_completion(ch["text"], ch["logprobs"], top)
+            self.assertEqual(r["usage"], plain["usage"])
+
+    def test_completions_logprobs_streaming(self):
+        self.start(0)
+        plain = self.completion({}, stream=True)
+        self.assertFalse(any("logprobs" in c["choices"][0] for c in plain))
+        chunks = self.completion({"logprobs": 2}, stream=True)
+        text, merged = "", {"tokens": [], "token_logprobs": [], "top_logprobs": [], "token_ids": [], "top_ids": []}
+        for c in chunks:
+            ch = c["choices"][0]
+            text += ch["text"]
+            self.assertIn("logprobs", ch)                  # every chunk carries the tokens since the previous one
+            for k in merged:
+                merged[k] += ch["logprobs"][k]
+        self.check_completion(text, merged, 2)
+
+    def test_completions_logprobs_batch_slots(self):
+        self.start(2)
+        out = {}
+
+        def go(i):
+            out[i] = self.completion({"logprobs": 1 + i})
+        threads = [threading.Thread(target=go, args=(i,)) for i in range(3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for i, r in out.items():
+            ch = r["choices"][0]
+            self.check_completion(ch["text"], ch["logprobs"], 1 + i)
+
+    def test_completions_bad_logprobs_is_a_400(self):
+        self.start(0)
+        for bad in (True, -1, 21, 2.5, "3"):
+            self.completion({"logprobs": bad}, status=400)
+        self.completion({"logprobs": 2, "echo": True}, status=400)
+        self.completion({"logprobs": None})                # null: none, as absent
+
     def test_responses_endpoint(self):
         self.start(0)
         body = {"model": "basalt", "input": "hi", "max_output_tokens": 64, "reasoning": {"effort": "none"},
