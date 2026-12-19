@@ -15,6 +15,7 @@ first, and the RAM floor decide what stays parked; whatever cannot stay is ended
 from __future__ import annotations
 
 import collections
+import contextlib
 import hashlib
 import threading
 import time
@@ -57,12 +58,14 @@ def gib(mib: int) -> str:
 
 class Turn:
     """A request's place: waiting in the queue, then granted until it leaves. A preload holds nothing once granted."""
-    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix")
+    __slots__ = ("svc", "state", "error", "holds", "at", "replica", "generation", "session", "prefix", "load_authorized")
 
-    def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None, prefix: str = ""):
+    def __init__(self, svc, holds: bool = True, *, generation: bool = False, session: bytes | None = None,
+                 prefix: str = "", load_authorized: bool = False):
         self.svc, self.holds, self.state, self.error, self.at = svc, holds, WAITING, None, time.time()
         self.replica, self.generation, self.session = svc, generation, session
         self.prefix = prefix[:POOL_PREFIX_CHARS]
+        self.load_authorized = bool(load_authorized)
 
 
 def load_failure(name: str, e: Exception) -> Exception:
@@ -267,11 +270,12 @@ class Router:
             }
         return snap
 
-    def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "") -> Turn:
+    def join(self, svc, *, generation: bool = False, session: str | None = None, prefix: str = "",
+             load_authorized: bool = False) -> Turn:
         """Take a turn for a model. Select the generation replica when the turn is granted."""
         key = hashlib.blake2b(session.encode("utf-8", "surrogatepass"), digest_size=16).digest() if (
             session and svc in self.pools) else None
-        turn = Turn(svc, generation=generation, session=key, prefix=prefix)
+        turn = Turn(svc, generation=generation, session=key, prefix=prefix, load_authorized=load_authorized)
         with self.cv:
             if self.stopping:
                 turn.state, turn.error = FAILED, EngineDied("the server is stopping")
@@ -587,10 +591,25 @@ class Router:
                         break
                     else:
                         self.cv.wait()
+                batch = [t for t in self.queue if t.svc is head]
+                any_auth = any(t.load_authorized for t in batch)
+                gate = getattr(head, "load_gate", None)
+                replicas = self.replicas_for(head)
+                if (
+                    gate is not None
+                    and not gate.autoload
+                    and not any_auth
+                    and any(not r.loaded() or getattr(r.engine, "asleep", False) is True for r in replicas)
+                ):
+                    try:
+                        gate.check("swap to the model")
+                    except Exception as refusal:  # noqa: BLE001 - refuse unauthenticated swap without unloading current
+                        self._fail_batch(head, load_failure(head.model, refusal))
+                        continue
                 self.swap = {"svc": head, "from": self.current.model if self.current else None,
                              "phase": "unloading" if self.current else "loading", "since": time.time()}
                 old, waiting = self.current, len(self.queue)
-            failure = self._swap(old, head, waiting)
+            failure = self._swap(old, head, waiting, load_authorized=any_auth)
             with self.cv:
                 if failure is None:
                     self.current = head
@@ -603,7 +622,7 @@ class Router:
                 self.swap = None
                 self.cv.notify_all()
 
-    def _swap(self, old, new, waiting: int) -> Exception | None:
+    def _swap(self, old, new, waiting: int, *, load_authorized: bool = False) -> Exception | None:
         """End `old` (park it, with a cache), start `new` (wake it, when parked); the failure, or None."""
         t = time.time()
         replicas = self.replicas_for(new)
@@ -629,10 +648,12 @@ class Router:
                 with self.cv:
                     self.current = None
                     self.swap["phase"] = "loading"
-            for replica in replicas:
-                replica.load()
-                loaded.append(replica)
-                replica.loading = False
+            gate = getattr(new, "load_gate", None)
+            with (gate.authorized() if (load_authorized and gate is not None) else contextlib.nullcontext()):
+                for replica in replicas:
+                    replica.load()
+                    loaded.append(replica)
+                    replica.loading = False
         except Exception as e:  # noqa: BLE001 - fail the waiting batch and leave the other models servable
             print(f"[server] error: {new.model} did not load: {e}", flush=True)
             if parked:

@@ -15,9 +15,12 @@ from serve.config import build_parser
 from serve.frontend import ChatTemplate
 from serve.handler import serve
 from serve.load_gate import LoadGate, LoadRefused, TokenRefused, make_token
+from serve.router import Router
 from serve.service import Service
 from serve.tests.test_loading import GatedEngine
+from serve.tests.test_sleep_control import ControlledEngine
 from serve.util.text import ByteTokenizer
+from unittest import mock
 
 TEMPLATE = Path(__file__).resolve().parents[1] / "chat_template.jinja"
 KEY = bytes(range(32))
@@ -37,11 +40,15 @@ class Tokens(unittest.TestCase):
 
     def test_refusals(self):
         self.gate.accept(self.token(10))
+        non_ascii_hmac = "\u00e9" * 64
         cases = {
             "missing": None, "empty": "", "malformed": "abc", "two parts": "1.2",
             "forged": self.token(11, key=b"x" * 32), "bad hex": f"12.{int(self.now) + 30}.zz",
             "expired": self.token(13, ttl=-1), "too long": self.token(14, ttl=load_gate.MAX_LIFETIME_S + 60),
             "reused": self.token(10), "older": self.token(9),
+            "non-ascii seq": f"1\u00b2.{int(self.now) + 30}.{'0' * 64}",
+            "non-ascii exp": f"15.{int(self.now) + 30}\u00b2.{'0' * 64}",
+            "non-ascii hmac": f"15.{int(self.now) + 30}.{non_ascii_hmac}",
         }
         for what, tok in cases.items():
             with self.subTest(what), self.assertRaises(TokenRefused):
@@ -217,6 +224,137 @@ class HttpAutoloadOn(Http):
     def test_status_reports_the_gate(self):
         with urllib.request.urlopen(self.base + "/v1/status", timeout=5) as r:
             self.assertTrue(json.loads(r.read())["load_gate"]["autoload"])
+
+
+class MultiModelLoadGate(unittest.TestCase):
+    """H3: multi-model swap under --no-autoload must not unload the running model without a token,
+    and authorized POST /load and POST /v1/load must succeed across the Router worker thread."""
+
+    def setUp(self):
+        tok = ByteTokenizer()
+        tpl = ChatTemplate.from_file(TEMPLATE)
+        self.gate = LoadGate(False, KEY)
+        self.eng_a = GatedEngine(tok)
+        self.eng_b = GatedEngine(tok)
+        self.eng_a.go.set()
+        self.eng_b.go.set()
+        self.svc_a = Service(self.eng_a, tok, tpl, model_name="A")
+        self.svc_b = Service(self.eng_b, tok, tpl, model_name="B")
+        self.svc_a.load_gate = self.gate
+        self.svc_b.load_gate = self.gate
+        self.router = Router([self.svc_a, self.svc_b])
+        self.httpd = serve(self.router, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.seq = 0
+
+    def tearDown(self):
+        self.router.stop()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def post(self, path, body, headers=None):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def token(self):
+        self.seq += 1
+        return {load_gate.TOKEN_HEADER: make_token(KEY, self.seq, time.time() + 30)}
+
+    def chat(self, model):
+        return self.post("/v1/chat/completions", {"model": model, "max_tokens": 8,
+                                                  "messages": [{"role": "user", "content": "hi"}]})
+
+    def test_unauthenticated_swap_refused_without_unloading_running_model_and_authorized_swap_succeeds(self):
+        # 1. Load model A via POST /load with valid supervisor token (through Router worker)
+        code, body = self.post("/load", {}, self.token())
+        self.assertEqual((code, body.get("status")), (200, "loaded"), body)
+        self.assertIs(self.router.current, self.svc_a)
+        self.assertTrue(self.svc_a.loaded())
+        self.assertEqual(self.chat("A")[0], 200)
+
+        # 2. Unauthenticated chat targeting model B must return 503 and NOT unload A
+        code_b, body_b = self.chat("B")
+        self.assertEqual(code_b, 503, body_b)
+        self.assertIs(self.router.current, self.svc_a)
+        self.assertTrue(self.svc_a.loaded())
+        self.assertEqual(self.eng_b.restarts, 0)
+        # Model A continues serving uninterrupted without re-loading
+        self.assertEqual(self.chat("A")[0], 200)
+        self.assertEqual(self.eng_a.restarts, 1)
+
+        # 3. Valid supervisor token on POST /v1/load {"model": "B"} succeeds across Router worker
+        code_load_b, body_load_b = self.post("/v1/load", {"model": "B"}, self.token())
+        self.assertEqual((code_load_b, body_load_b.get("status")), (200, "loaded"), body_load_b)
+        self.assertIs(self.router.current, self.svc_b)
+        self.assertTrue(self.svc_b.loaded())
+        self.assertEqual(self.chat("B")[0], 200)
+
+
+class WakeWithNoAutoload(unittest.TestCase):
+    """M8: POST /wake must wake a live asleep process even under --no-autoload,
+    while refusing a cold reload if the process died."""
+
+    def setUp(self):
+        tok = ByteTokenizer()
+        tpl = ChatTemplate.from_file(TEMPLATE)
+        self.eng = ControlledEngine(tok)
+        self.svc = Service(self.eng, tok, tpl)
+        self.svc.load_gate = LoadGate(False, KEY)
+        self.ram = mock.patch.object(self.svc, "_sleep_fits", return_value=None)
+        self.ram.start()
+        self.router = Router([self.svc])
+        self.httpd = serve(self.router, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.router.stop()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.ram.stop()
+
+    def post(self, path, body=None, headers=None):
+        req = urllib.request.Request(self.base + path, data=json.dumps({} if body is None else body).encode(),
+                                     headers={"Content-Type": "application/json", **(headers or {})})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read() or b"{}")
+
+    def test_wake_live_asleep_process_succeeds_and_dead_process_refused(self):
+        self.assertEqual(self.post("/sleep"), (200, {"status": "asleep"}))
+        self.assertTrue(self.eng.asleep)
+        # Live asleep process wakes without a supervisor load token
+        self.assertEqual(self.post("/wake"), (200, {"status": "awake"}))
+        self.assertFalse(self.eng.asleep)
+        self.assertEqual(self.eng.wakes, 1)
+
+        # Put to sleep again, then simulate engine death before /wake -> cold load must be refused (503)
+        self.assertEqual(self.post("/sleep"), (200, {"status": "asleep"}))
+        self.eng.up = False
+        code, body = self.post("/wake")
+        self.assertEqual(code, 503, body)
+        self.assertEqual(self.eng.starts, 0)
+
+    def test_non_ascii_token_over_http_returns_403(self):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=5)
+        try:
+            # HTTP headers are latin-1 encoded; '\u00b2' (superscript 2) and '\u00e9' are valid latin-1, non-ASCII
+            bad_hmac = "\u00e9" * 64
+            conn.request("POST", "/load", body=b"{}", headers={
+                "Content-Type": "application/json",
+                load_gate.TOKEN_HEADER: f"1\u00b2.{int(time.time()) + 30}.{bad_hmac}",
+            })
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 403)
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":

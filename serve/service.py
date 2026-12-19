@@ -504,7 +504,7 @@ class Service:
         self.load_kind, self.loading = "weights", True      # from the first poll, not from when the thread gets the fifo
         threading.Thread(target=run, daemon=True).start()
 
-    def ensure_loaded(self):
+    def ensure_loaded(self, *, allow_wake_without_token: bool = False):
         """Start the engine if it is not running, after the before_load hook and VRAM check. Caller holds fifo."""
         if self.external_sleep:
             raise GpuBusy("the model was put to sleep externally; POST /wake before using it")
@@ -515,7 +515,7 @@ class Service:
         self.load_kind = "wake" if getattr(self.engine, "asleep", False) is True else "weights"
         self.loading = True
         try:
-            self._ensure_loaded()
+            self._ensure_loaded(allow_wake_without_token=allow_wake_without_token)
             if self.on_loaded is not None:
                 self.on_loaded()
         except (EngineDied, GpuBusy) as e:
@@ -525,18 +525,21 @@ class Service:
         finally:
             self.loading = False
 
-    def _ensure_loaded(self):
+    def _ensure_loaded(self, *, allow_wake_without_token: bool = False):
         if self.stopping.is_set():
             raise EngineDied("the server is stopping")
-        if not self.loaded() or getattr(self.engine, "asleep", False) is True:
+        asleep = getattr(self.engine, "asleep", False) is True
+        if not self.loaded() or (asleep and not allow_wake_without_token):
             self.load_gate.check()                      # autoload off: refused before anything is allocated
-        if getattr(self.engine, "asleep", False) is True:
+        if asleep:
             self._wake()
         if self.loaded():
             if self._vision_down():
                 print("[server] restarting the vision encoder", flush=True)
                 self.vision.restart()
             return
+        if allow_wake_without_token:
+            self.load_gate.check()                      # wake fell back to cold start: still requires supervisor token
         if self.before_load:
             cmd = self.before_load
             print(f"[server] before_load: {cmd if isinstance(cmd, str) else ' '.join(map(str, cmd))}", flush=True)
@@ -1315,7 +1318,7 @@ class Service:
         held = self.external_sleep
         try:
             self.external_sleep = False
-            self.ensure_loaded()
+            self.ensure_loaded(allow_wake_without_token=True)
             self.last_request_at = time.time()
             return "awake"
         except Exception:

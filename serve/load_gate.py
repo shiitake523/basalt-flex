@@ -68,7 +68,12 @@ class LoadGate:
         if not token:
             raise TokenRefused(f"loads go through the supervisor: {TOKEN_HEADER} is missing")
         parts = token.strip().split(".")
-        if len(parts) != 3 or not parts[0].isdigit() or not parts[1].isdigit():
+        if (
+            len(parts) != 3
+            or not (parts[0].isascii() and parts[0].isdigit())
+            or not (parts[1].isascii() and parts[1].isdigit())
+            or not parts[2].isascii()
+        ):
             raise TokenRefused("malformed load token")
         seq, expires = int(parts[0]), int(parts[1])
         want = make_token(self.key, seq, expires).rsplit(".", 1)[1]
@@ -84,6 +89,10 @@ class LoadGate:
                 raise TokenRefused("load token already used, or older than the last one")
             self.last_seq = seq
         return seq
+
+    def is_authorized(self) -> bool:
+        """Whether this thread currently holds an accepted supervisor load token."""
+        return bool(getattr(self.local, "ok", False))
 
     @contextmanager
     def authorized(self):

@@ -352,8 +352,9 @@ def make_handler(target: Service | Router):
                         if remaining <= 0:
                             break
                     prefix = "".join(chunks)
+            gate = getattr(self.svc, "load_gate", None)
             self.turn = router.join(self.svc, generation=live is not None, session=live.session if live else None,
-                                    prefix=prefix)
+                                    prefix=prefix, load_authorized=gate.is_authorized() if gate is not None else False)
             if not router.wait(self.turn, 0):
                 cancel, beat = self._client_cancel(), time.monotonic()
                 while not router.wait(self.turn, TURN_POLL_S):
@@ -650,8 +651,8 @@ def make_handler(target: Service | Router):
                     self._json(403, {"error": {"type": "forbidden", "message": str(e)}})
                     return
                 try:
-                    self._take_turn()
                     with gate.authorized():
+                        self._take_turn()
                         router.load(self.svc)
                     self._json(200, {"status": "loaded"})
                 except (GpuBusy, EngineDied) as e:
