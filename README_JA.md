@@ -117,6 +117,7 @@ Send-BasaltRequest '/v1/ram' @{resident_budget_mib=1024; if_idle=$true}
 - **推論中 RAM 縮小（`RAM_MID`）**：`mid_decode: true` を付けるとデコード窓の末尾で動的 RAM を縮小し、完了した遅延解放は実パイプの `RAM_FREE` 通知により追加コマンドなしで自動反映されます。
 - **推論中 RAM 拡張（`POST /v1/ram/grow`）**：`--api-key` 認証、ループバックでの直接接続、単一エンジンが必要です。対象の推論実行中に `GET /v1/status` の `ram` から `engine_id`・`request_epoch`・`slot_epoch` を取得し、その推論が終わる前に `delta_mib=64` とともに送信します。`--exp ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25`（DFlash2 `spec=8` は 64 MiB 刻み、`spec=0` は 64/128/256 MiB）で起動すると、4 軸の安全床（物理 RAM・Commit・DXGI・NVML VRAM）を守りながら推論の裏で SSD Expert を段階ロードできます。`adapt_tier_aware=1` 下では `ram_grow_bg_guard_swaps` が自動で `ssd_cap × 2`（`96`）＋候補枯渇時の段階縮小フォールバックとなり、明示指定時は旧互換を維持します。部分指定・不整合なフラグには起動時に 1 回警告を出します。
 - **異常時の安全停止**：DMA 失敗時は変更を巻き戻し、致命的な CUDA エラーを記録して後続処理を拒否します。`--no-autoload` では `POST /load` に監督プロセス発行の使い切り HMAC トークンが必要です。[運用と負荷制御](docs/running.md) を参照してください。
+- **自動伸縮コンパニオンツール**：エンジン本体は外部制御向けの安全 API のみを提供します（`ram_grow_bg=2` は自動拡張スイッチではなく裏スレッド準備モードです）。Windows Job Object 連動付きの外部自動 RAM/VRAM 拡縮監督は [basalt-flex-governor](https://github.com/shiitake523/basalt-flex-governor) を参照してください。
 
 ## 出典とライセンス
 
