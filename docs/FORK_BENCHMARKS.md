@@ -4,7 +4,7 @@
 
 This document records two sets of measurements on the same Windows 11 12 GiB VRAM workstation:
 
-1. **Primary 3-seed comparison (Sections 1–3):** Head-to-head measurement of this published fork revision (engine/serve/tests/CMake identical to integrated development commit `d80d3410c`, `bin/basalt.exe` SHA-256 `44b5e784...`) against the **official prebuilt Windows release of upstream Basalt `v0.9.0` (`1db71e3f`, SHA-256 `d560556a...`)** on the same machine and model pack, covering 12 quality/speed conditions × 3 seeds (720 responses), 16k/32k long-context extraction (3 consecutive rounds each), and single-process live VRAM/RAM resizing + mid-decode `RAM_MID_GROW` + idle `EXPERT` round-trip switching + mid-decode `RAM_MID` + zero-command `RAM_FREE` verification.
+1. **Primary 3-seed comparison (Sections 1–3):** Head-to-head measurement of this published fork revision (engine/serve/tests/CMake identical to public commit `8aaba3402`, `bin/basalt.exe` SHA-256 `44b5e784...`) against the **official prebuilt Windows release of upstream Basalt `v0.9.0` (`1db71e3f`, SHA-256 `d560556a...`)** on the same machine and model pack, covering 12 quality/speed conditions × 3 seeds (720 responses), 16k/32k long-context extraction (3 consecutive rounds each), and single-process live VRAM/RAM resizing + mid-decode `RAM_MID_GROW` + idle `EXPERT` round-trip switching + mid-decode `RAM_MID` + zero-command `RAM_FREE` verification.
 2. **Earlier feature ablations (Sections 4–6):** Isolated development measurements for idle expert switching normalization, DFlash2 phase-boundary determinism, tier-aware swap caps, Windows AVX2/VNNI NVFP4 microbenchmarks, and rejected experiments.
 
 ## Scope and limitations
@@ -19,7 +19,7 @@ This document records two sets of measurements on the same Windows 11 12 GiB VRA
 - **Model:** Qwen4-35B-A3B-Uncensored-NVFP4 (same pack and expert profile shared by both engines).
 - **Binaries:**
   - Official upstream `v0.9.0` (`1db71e3f`): official `basalt-v0.9.0-windows-x64.zip` release archive (`basalt.exe` SHA-256 `d560556a...`).
-  - Fork (`pub/p8-1234-release`, identical code to `d80d3410c`): compiled on the same machine with MSVC 19.44, CUDA 13.0.88, Ninja, Release, `sm_120`, `BASALT_MODELS=qwen4exp` (`basalt.exe` SHA-256 `44b5e784...`).
+  - Fork (`pub/p8-1234-release`, engine code at `8aaba3402`): compiled on the same machine with MSVC 19.44, CUDA 13.0.88, Ninja, Release, `sm_120`, `BASALT_MODELS=qwen4exp` (`basalt.exe` SHA-256 `44b5e784...`).
 - **Common server flags:** `max-running=1`, `max-context=65536`, `kv=int8`, `drafter=dflash2`, `spec=8`, `suffix-draft=0`, `prompt-cache=0`, `resident-experts`, `resident-budget-gib=1.0`, `vram-reserve-mib=1536`, `ram-reserve-mib=4096`, `adapt-swaps=160`, `ple-io=direct`, `pool-workers=19`, `pool-affinity=all`, `checkpoint-pool-mib=320`. Fork additionally enables `--vram-elastic` and `--expert-count` / `--expert-norm`.
 - **Request parameters:** One discarded warmup prompt ran before the suite to avoid cold OS file-cache skew on Condition 1. Every request set `reasoning_effort="high"`, base `temperature=1.0`, `top_p=0.95`, `top_k=20`, and seeds `42`, `101`, `202` across three full Part 1 passes (separate server process per condition, shared OS file cache). Part 1 used `max_tokens=8192`; Part 2 used `max_tokens=2048`.
 - **Phase-sampling recipes:**
@@ -48,7 +48,7 @@ Across all 36 condition runs (720 responses), task errors were **0**, CUDA/TDR e
 | Fork `k=12, precise` | 34/60 | 56.7% | 11/11/12 | 208.3 | +9.8% | 204.5–210.6 | 209.7 (+7.5%) | 218.3 (+11.0%) | 473.9 | 0.55 | 175.7 | 15.50 | 80.7 | 71.1 | 4.02 | 10.26 | 10,822 |
 | Fork `k=16, precise` | 31/60 | 51.7% | 11/11/9 | 163.1 | -14.0% | 158.1–166.1 | 164.1 (-15.9%) | 175.4 (-10.8%) | 437.0 | 0.61 | 192.0 | 18.58 | 76.5 | 70.8 | 4.03 | 15.41 | 10,824 |
 
-\* **Note on `v0.9.0` short-prompt prefill and `M1`:** Official `v0.9.0` folds short prompts (<128 tokens, 10 of 20 Part 1 tasks) into decode windows (`--short-read`), reporting `prompt_ms = 0.1–0.4 ms` and inflated apparent prefill figures (`>200k tok/s`). Its Part 1 prefill column is therefore shown as `–*`; true prefill throughput is compared in Part 2 (16k / 32k). Official `v0.9.0` also exhibited ~10 s cold TTFT and 81–101 tok/s on task `M1` across all three seeds; the **No-M1 Decode (19 tasks)** and **Token-weighted Decode** columns confirm that the fork's advantage (`+31.5%` / `+34.8%` at `k=8, off` and `+60.2%` / `+63.2%` at `k=6, precise`) holds independently of `M1`.
+\* **Note on `v0.9.0` short-prompt prefill and `M1`:** Official `v0.9.0` folds short prompts (<128 tokens, 10 of 20 Part 1 tasks) into decode windows (`--short-read`), yielding reported prompt times of `0.1–0.7 ms` across 30 observations. Apparent prefill rates ranged from about 161k to 1,130k tok/s and exceeded 200k tok/s in 27 of 30 observations. Its Part 1 prefill column is therefore shown as `–*`; true prefill throughput is compared in Part 2 (16k / 32k). Official `v0.9.0` also exhibited ~10 s cold TTFT and 81–101 tok/s on task `M1` across all three seeds; the **No-M1 Decode (19 tasks)** and **Token-weighted Decode** columns confirm that the fork's advantage (`+31.5%` / `+34.8%` at `k=8, off` and `+60.2%` / `+63.2%` at `k=6, precise`) holds independently of `M1`.
 
 ### Domain breakdown (15 tasks per domain across 3 seeds)
 
@@ -67,11 +67,11 @@ Across all 36 condition runs (720 responses), task errors were **0**, CUDA/TDR e
 | Fork `k=12, precise` | 9/15 | 6/15 | 12/15 | 7/15 | 34/60 |
 | Fork `k=16, precise` | 10/15 | 6/15 | 8/15 | 7/15 | 31/60 |
 
-### Why this fork decodes faster than `v0.9.0` on this 12 GiB Windows machine
+### Possible contributors to the observed decode difference
 
-Three fork-specific mechanisms account for the `+34.8%` gap at `k=8, off`:
-1. **Windows AVX2/VNNI NVFP4 CPU kernel optimization (`cb01d913f`):** On Core i7-14700 (AVX-VNNI, 15-run median, bit-exact across all 16 shapes), this fork's 4-row `NT=1` / zero-spill / `slli`-sign kernel outperforms upstream `v0.9.0`'s `nvfp4_avx2_rows` (`20f1e8ea`) by **+32.5% on Down `NT=1`** (`30.47` vs. `45.16 µs`), **+31.3% on Gate/Up `NT=1`** (`65.73` vs. `95.73 µs`), and **+15.7% to +18.0% at `NT=2`**.
-2. **Elastic KV (`elastic_kv_vram=1`):** Backing 4,096 KV cells initially instead of full 65,536 cells frees ~0.69 GiB of VRAM for the expert cache (`~3,613–3,658` vs. `~3,274–3,387` GPU slots on `v0.9.0`).
+Three mechanisms are plausible contributors to the observed `+34.8%` decode difference at `k=8, off`. The published head-to-head comparison did not isolate their individual contributions.
+1. **Windows AVX2/VNNI NVFP4 CPU kernel optimization (`0fac3852e`):** On Core i7-14700 (AVX-VNNI, 15-run median, bit-exact across all 16 shapes), this fork's 4-row `NT=1` / zero-spill / `slli`-sign kernel outperforms upstream `v0.9.0`'s `nvfp4_avx2_rows` (`20f1e8ea`) by **+32.5% on Down `NT=1`** (`30.47` vs. `45.16 µs`), **+31.3% on Gate/Up `NT=1`** (`65.73` vs. `95.73 µs`), and **+15.7% to +18.0% at `NT=2`**.
+2. **Elastic KV (`elastic_kv_vram=1`):** The fork initially backs 4,096 of 65,536 KV cells. At `k=8, off`, initial GPU expert slots ranged from 3,726–3,736 on the fork and 3,387–3,397 on `v0.9.0` in Part 1. Part 2 started with 3,728 vs. 3,389. Each paired comparison measured **+339 slots**. The separate Part 3 run started with 3,658 slots at V1.
 3. **Default-on tier-aware swapping (`adapt_tier_aware=1`, `adapt_ssd_cap=48`):** Cuts SSD promotion churn by ~50% while prioritizing low-cost RAM-resident swaps.
 
 ## 2. Long context (16k and 32k extraction, 3 consecutive rounds, `seed=42`)
@@ -81,14 +81,14 @@ Each configuration ran 3 consecutive `L16` (`16,383` tokens) and `L32` (`32,772`
 | Configuration | Task | Prompt | Pass | R1 Prefill | Mean / Med Prefill (tok/s) | R1 TTFT (s) | Mean / Med TTFT (s) | R1 Decode | Mean / Med Decode (tok/s) | R1 Wall (s) | Mean / Med Wall (s) | Min Free VRAM (MiB) |
 |---|---|---:|---:|---:|---|---:|---|---:|---|---:|---|---:|
 | Official `v0.9.0` (`k=8, off`) | L16 | 16,383 | 3/3 | 4915.4 | 9453.4 / 11688.0 | 3.4 | 2.07 / 1.4 | 54.2 | 144.4 / 158.0 | 6.29 | 4.10 / 3.84 | 1,636 |
-| Official `v0.9.0` (`k=8, off`) | L32 | 32,772 | 3/3 | 10512.9 | 11350.9 / 11741.2 | 3.1 | 2.90 / 2.8 | 185.6 | 215.0 / 203.2 | 3.89 | 3.96 / 3.88 | 1,636 |
-| Fork `k=8, off` | L16 | 16,383 | 3/3 | 6316.2 | 7386.9 / 7795.5 | 2.7 | 2.33 / 2.2 | 101.6 | 164.7 / 176.6 | 4.69 | 3.88 / 3.73 | 1,416 |
+| Official `v0.9.0` (`k=8, off`) | L32 | 32,772 | 3/3 | 10512.9 | 11350.9 / 11741.2 | 3.1 | 2.90 / 2.8 | 185.6 | 215.0 / 203.2 | 3.89 | 3.96 / 3.89 | 1,636 |
+| Fork `k=8, off` | L16 | 16,383 | 3/3 | 6316.2 | 7386.9 / 7795.5 | 2.7 | 2.33 / 2.2 | 101.6 | 164.7 / 176.6 | 4.69 | 3.88 / 3.72 | 1,416 |
 | Fork `k=8, off` | L32 | 32,772 | 3/3 | 11432.4 | 11644.6 / 11692.6 | 2.9 | 2.87 / 2.9 | 157.2 | 176.2 / 178.5 | 4.94 | 4.51 / 4.56 | 1,416 |
-| Fork `k=6, precise` | L16 | 16,383 | 3/3 | 6447.5 | 7469.9 / 7859.8 | 2.6 | 2.27 / 2.1 | 152.3 | 204.4 / 230.1 | 4.05 | 3.44 / 3.21 | 1,416 |
+| Fork `k=6, precise` | L16 | 16,383 | 3/3 | 6447.5 | 7469.9 / 7859.8 | 2.6 | 2.27 / 2.1 | 152.3 | 204.4 / 230.1 | 4.05 | 3.45 / 3.21 | 1,416 |
 | Fork `k=6, precise` | L32 | 32,772 | 3/3 | 11610.6 | 11790.2 / 11717.3 | 2.9 | 2.87 / 2.9 | 202.4 | 226.9 / 214.3 | 4.14 | 3.84 / 3.80 | 1,416 |
 
-- **L32 (32k):** With the fork's low-pinned bare `--prefill auto` cap (`16384` tokens → `11008 × 3` chunks, borrowing `1.88 GiB` instead of a single `33024` / `4.62 GiB` chunk), Fork 32k prefill reached parity/slightly above `v0.9.0` (mean **11,645 / 11,790** vs. **11,351 tok/s**, R1 **11,432 / 11,611** vs. **10,513 tok/s**). For total 32k completion time (Wall), **`k=6, precise`** beat `v0.9.0` (mean **3.84 vs. 3.96 s**, median **3.80 vs. 3.89 s**), whereas **`k=8, off`** trailed `v0.9.0` (mean **4.51 vs. 3.96 s**) because its long-context decode averaged `176.2` vs. `215.0 tok/s`.
-- **L16 (16k):** `v0.9.0` achieved higher warmed 16k prefill (mean `9,453` / median `11,688` vs. Fork `7,387` / `7,796 tok/s`), while Fork finished faster in total wall time on both **`k=8, off`** (mean **3.88 vs. 4.10 s**, median **3.73 vs. 3.84 s**) and **`k=6, precise`** (mean **3.45 s**, median **3.21 s**).
+- **L32 (32k):** With the fork's low-pinned bare `--prefill auto` cap (`16384` tokens → `11008 × 3` chunks, requiring 1.88 GiB of buffers versus 4.62 GiB for a single `33024` chunk), Fork 32k prefill reached parity/slightly above `v0.9.0` (mean **11,645 / 11,790** vs. **11,351 tok/s**, R1 **11,432 / 11,611** vs. **10,513 tok/s**). For total 32k completion time (Wall), **`k=6, precise`** beat `v0.9.0` (mean **3.84 vs. 3.96 s**, median **3.80 vs. 3.89 s**), whereas **`k=8, off`** trailed `v0.9.0` (mean **4.51 vs. 3.96 s**) because its long-context decode averaged `176.2` vs. `215.0 tok/s`.
+- **L16 (16k):** `v0.9.0` achieved higher 16k prefill (3-round mean, including R1, `9,453` / median `11,688` vs. Fork `7,387` / `7,796 tok/s`), while Fork finished faster in total wall time on both **`k=8, off`** (mean **3.88 vs. 4.10 s**, median **3.72 vs. 3.84 s**) and **`k=6, precise`** (mean **3.45 s**, median **3.21 s**).
 
 ## 3. Extended elastic memory & all-in-one verification (`k=8, off`, single process, 0 reloads)
 
@@ -175,4 +175,4 @@ Cap 48 gave the shortest wall time (+8.0% decode, -49.9% SSD swaps, -10.6% CPU r
 
 - **Looped-Qwen4:** Deferred. Extra per-pass GDN and KV state would compete with expert cache on a 12 GiB GPU, and available evidence did not justify the quality/latency trade-off.
 - **Extra CPU pool/warm-mode experiments:** `--profile` breakdowns indicated an effective DDR5 bandwidth ceiling near 40 GB/s on this machine. With `k=8`, `cpu_pool_opt=1` (131.30 tok/s) and `cpu_warm_mode=0` or `2` (139.96 / 141.94 tok/s) did not beat controls (143.24 / 143.32 tok/s) and were left out of this release.
-- **Upstream `nvfp4_avx2_rows` replacement (`20f1e8ea` / `c273f5b4`):** Direct interleaved microbenchmarks on Core i7-14700 showed the fork's existing `cb01d913f` kernel was 16%–32% faster at `NT=1..2` (bit-exact across all 16 shapes), so the fork kernel was kept.
+- **Upstream `nvfp4_avx2_rows` replacement (`20f1e8ea` / `c273f5b4`):** Direct interleaved microbenchmarks on Core i7-14700 showed the fork's existing kernel in [nvfp4_avx2_rows.inc](../src/kernels/cpu/nvfp4_avx2_rows.inc) was 16%–32% faster at `NT=1..2` (bit-exact across all 16 shapes), so the fork kernel was kept.

@@ -28,8 +28,9 @@ Measured on Windows 11, Core i7-14700, RTX 5070 (12 GiB), 32 GiB RAM with Qwen4-
 | Fork `k=4, precise` (`token_alpha`) | 41/60 (68.3%) | 343.3 tok/s | +81.0% | 347.4 (+76.5%) | 205.6 s | 15.05 | Fastest decode; longer traces |
 | Fork `k=12, precise` (`token_alpha`) | 34/60 (56.7%) | 208.3 tok/s | +9.8% | 218.3 (+11.0%) | 175.7 s | 15.50 | Experimental (`k=12/16` reduced accuracy) |
 
-- **How to read the table:** Speed deltas reflect the **published fork configuration as a whole** (including fork-only Windows AVX2/VNNI NVFP4 CPU kernels, elastic KV freeing ~340–400 additional GPU expert slots, and tier-aware swapping), not the isolated effect of a single change. Excluding `M1` (where `v0.9.0` showed ~10 s cold TTFT across all 3 seeds), the 19-task mean decode remains **+31.5%** at `k=8, off` (`256.4` vs. `195.0 tok/s`) and **+60.2%** at `k=6, precise` (`312.3 tok/s`). Official `v0.9.0` folds short prompts into decode windows (`--short-read`), so short-prompt prefill rates are omitted from Part 1 and compared cleanly on long contexts in Part 2. Pass counts come from a custom 20-task × 3-seed suite and do **not** prove general capability improvement or non-inferiority.
-- **Long context (16k / 32k, 3 consecutive rounds each):** All three tested configurations passed **6/6 (100%)**. Low-pinned bare `--prefill auto` capping (`16384` tokens → `11008 × 3` at 32k) brought Fork 32k prefill to parity/slightly above `v0.9.0` (3-round mean **11,645 / 11,790** vs. **11,351 tok/s**). For total wall time, **`k=6, precise`** beat `v0.9.0` on both lengths (16k mean **3.45 vs. 4.10 s**, median **3.21 vs. 3.84 s**; 32k mean **3.84 vs. 3.96 s**, median **3.80 vs. 3.89 s**). **`k=8, off`** was faster at 16k (mean **3.88 vs. 4.10 s**) and slower at 32k (mean **4.51 vs. 3.96 s**) due to lower long-context decode (`176.2` vs. `215.0 tok/s`), while `v0.9.0` kept higher warmed 16k prefill (mean `9,453` vs. `7,387 tok/s`).
+- **How to read the table:** Speed deltas reflect the **published fork configuration as a whole** (including fork-only Windows AVX2/VNNI NVFP4 CPU kernels, elastic KV, and tier-aware swapping), not the isolated effect of a single change. Excluding `M1` (where `v0.9.0` showed ~10 s cold TTFT across all 3 seeds), the 19-task mean decode remains **+31.5%** at `k=8, off` (`256.4` vs. `195.0 tok/s`) and **+60.2%** at `k=6, precise` (`312.3 tok/s`). Official `v0.9.0` folds short prompts into decode windows (`--short-read`), so short-prompt prefill rates are omitted from Part 1 and compared cleanly on long contexts in Part 2. Pass counts come from a custom 20-task × 3-seed suite and do **not** prove general capability improvement or non-inferiority.
+- **Initial GPU expert slots:** At `k=8, off`, the fork started Part 1 with 3,726–3,736 slots vs. 3,387–3,397 for `v0.9.0` across the three seeds. Part 2 started with 3,728 vs. 3,389. The difference was **+339 slots** in each paired run.
+- **Long context (16k / 32k, 3 consecutive rounds each):** All three tested configurations passed **6/6 (100%)**. Low-pinned bare `--prefill auto` capping (`16384` tokens → `11008 × 3` at 32k) brought Fork 32k prefill to parity/slightly above `v0.9.0` (3-round mean **11,645 / 11,790** vs. **11,351 tok/s**). For total wall time, **`k=6, precise`** beat `v0.9.0` on both lengths (16k mean **3.45 vs. 4.10 s**, median **3.21 vs. 3.84 s**; 32k mean **3.84 vs. 3.96 s**, median **3.80 vs. 3.89 s**). **`k=8, off`** was faster at 16k (mean **3.88 vs. 4.10 s**) and slower at 32k (mean **4.51 vs. 3.96 s**) due to lower long-context decode (`176.2` vs. `215.0 tok/s`), while `v0.9.0` kept higher 16k prefill (3-round mean, including R1, `9,453` vs. `7,387 tok/s`).
 - **Single-process elasticity & all-in-one verification (0 reloads):**
   - Freed **+1,536 MiB** NVML VRAM in 119.0 ms and restored **3,654 / 3,658 expert-cache slots (99.89% slot-count recovery)** in 280.8 ms (post-recovery probe `264.0 tok/s`, PASS).
   - Applied **two mid-decode `RAM_MID_GROW` expansions** (Mode B, 64 MiB each, 37 experts per grow, `use_permille=997`, automatic `guard_swaps=96`, start pauses **6.12 / 4.94 ms**, publish pauses **8.64 / 6.20 ms**, both natural `stop` and verified correct).
@@ -49,7 +50,7 @@ python -m pip install -r requirements.txt
 .\bin\basalt.exe serve .\models\model.basalt --alias demo --max-running 1 --max-context 65536 --kv int8 --drafter dflash2 --spec 8 --suffix-draft 0 --resident-experts --resident-budget-gib 1.0 --vram-elastic --vram-reserve-mib 1536 --adapt-swaps 160 --expert-count 8 --expert-norm none --exp "elastic_kv_vram=1,solo_stage=0,df_rule=0,hc_pf_next=1,head_pf=8,commit_early=1,nvfp4_tc_mix=1,ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25"
 ```
 
-Reduce `--max-context` if you run out of memory. To call `POST /v1/ram/grow`, start the server with `--api-key <key>` and send `Authorization: Bearer <key>`. Run the remaining examples in order in a second PowerShell window and enter the server URL printed at startup.
+Reduce `--max-context` if memory is tight. Run the remaining examples in order in a second PowerShell window. If you started the server with `--api-key <key>`, set `$env:BASALT_API_KEY` in that window to the same key before running the examples. Otherwise leave it unset. Use the loopback URL printed at startup.
 
 ## 1. Switch routed experts between requests
 
@@ -57,9 +58,13 @@ Start at the trained count of 8. Try 6 (`token_alpha`) for the best measured spe
 
 ```powershell
 $base = Read-Host 'Server URL without trailing slash'
-Invoke-RestMethod "$base/v1/status"
+$headers = @{}
+if ($env:BASALT_API_KEY) {
+    $headers.Authorization = "Bearer $env:BASALT_API_KEY"
+}
+Invoke-RestMethod "$base/v1/status" -Headers $headers
 function Send-BasaltRequest($route, $body) {
-    Invoke-RestMethod "$base$route" -Method Post -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 6)
+    Invoke-RestMethod "$base$route" -Headers $headers -Method Post -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 6)
 }
 Send-BasaltRequest '/v1/expert' @{expert_count=6; expert_norm='token_alpha'}
 ```
@@ -99,7 +104,7 @@ Send-BasaltRequest '/v1/ram' @{resident_budget_mib=1024; if_idle=$true}
 ```
 
 - **Mid-decode RAM shrink (`RAM_MID`):** `POST /v1/ram` with `mid_decode: true` shrinks dynamic RAM regions at decode-window boundaries while keeping the request running; completed deferred frees report automatically via real-pipe `RAM_FREE` notices without needing another command.
-- **Mid-decode RAM growth (`POST /v1/ram/grow`):** When started with `--api-key` and `--exp ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25` (DFlash2 `spec=8`, 64 MiB chunks; or `spec=0` for 64/128/256 MiB), an authorized client can submit `@{engine_id=...; request_epoch=...; slot_epoch=...; delta_mib=64}` from `/v1/status` (`ram`) to stage hot SSD experts off the decode thread and publish them at a drained window boundary while respecting 4-axis safety floors (RAM, Commit, DXGI, NVML VRAM). Under `adapt_tier_aware=1`, `ram_grow_bg_guard_swaps` automatically defaults to `ssd_cap * 2` (`96`) with starvation retry; explicit values keep exact legacy behavior. Partial or mismatched `ram_mid_grow*` flags emit a single startup warning.
+- **Mid-decode RAM growth (`POST /v1/ram/grow`):** This endpoint requires `--api-key` authentication, a direct loopback connection and a single engine. During the target inference, read `engine_id`, `request_epoch` and `slot_epoch` from the `ram` section of `GET /v1/status` and submit them before that request finishes. With `--exp ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25` (DFlash2 `spec=8`, 64 MiB chunks; or `spec=0` for 64/128/256 MiB), an authorized client can submit `@{engine_id=...; request_epoch=...; slot_epoch=...; delta_mib=64}` to stage hot SSD experts off the decode thread and publish them at a drained window boundary while respecting 4-axis safety floors (RAM, Commit, DXGI, NVML VRAM). Under `adapt_tier_aware=1`, `ram_grow_bg_guard_swaps` automatically defaults to `ssd_cap * 2` (`96`) with starvation retry; explicit values keep exact legacy behavior. Partial or mismatched `ram_mid_grow*` flags emit a single startup warning.
 - **Fail-closed safety:** Failed adaptive DMA triggers rollback, a fatal CUDA error latches and blocks further work, and `--no-autoload` gates `POST /load` with one-use HMAC tokens. See [memory controls and the load gate](docs/running.md).
 
 ## Origins and license

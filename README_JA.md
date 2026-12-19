@@ -28,8 +28,9 @@
 | Fork `k=4, precise` (`token_alpha`) | 41/60 (68.3%) | 343.3 tok/s | +81.0% | 347.4 (+76.5%) | 205.6 s | 15.05 s | 最速 Decode（思考長は増加） |
 | Fork `k=12, precise` (`token_alpha`) | 34/60 (56.7%) | 208.3 tok/s | +9.8% | 218.3 (+11.0%) | 175.7 s | 15.50 s | 実験設定（`k=12/16` は正答率低下） |
 
-- **表の読み方**：速度差は Windows 向け NVFP4 AVX2/VNNI CPU 最適化・弾性 KV による GPU スロット増（約 +340〜400 スロット）・tier-aware スワップを含む **公開構成全体としての比較** であり、単独機能の寄与分離ではありません。`v0.9.0` で初回 TTFT が約 10 秒かかった `M1` を除外した 19 問平均でも、Fork は `k=8, off` で **+31.5%**（`256.4` vs `195.0 tok/s`）・`k=6, precise` で **+60.2%**（`312.3 tok/s`）を維持します。また `v0.9.0` は短プロンプトをデコード窓へ折り畳む（`--short-read`）ため、Part 1 の短文 Prefill は比較から除外し Part 2 長文で比較しています。正答数は独自 20 問 × 3 シードの結果であり、**汎用的な性能向上や非劣性の証明ではありません**。
-- **長文（16k / 32k・各 3 ラウンド連続）**：全 3 構成とも **6/6（100%）正答**。低 pinned 自動 Prefill 上限（`16384` tokens → 32k で `11008 × 3` 自動分割）により、32k Prefill は `v0.9.0` と同等〜微増（3 回平均 **11,645 / 11,790** vs **11,351 tok/s**）へ回復しました。総完了時間（Wall）は **`k=6, precise`** が両長文で `v0.9.0` を上回り（16k 平均 **3.45 vs 4.10 s**・中央値 **3.21 vs 3.84 s**、32k 平均 **3.84 vs 3.96 s**・中央値 **3.80 vs 3.89 s**）、**`k=8, off`** は 16k で優位（平均 **3.88 vs 4.10 s**）・32k では長文 Decode 差（`176.2` vs `215.0 tok/s`）により `v0.9.0` に譲りました（平均 **4.51 vs 3.96 s**）。なお 16k ウォーム時 Prefill 自体は `v0.9.0` が優位（平均 `9,453` vs `7,387 tok/s`）です。
+- **表の読み方**：速度差は Windows 向け NVFP4 AVX2/VNNI CPU 最適化・弾性 KV・tier-aware スワップを含む **公開構成全体としての比較** であり、単独機能の寄与分離ではありません。`v0.9.0` で初回 TTFT が約 10 秒かかった `M1` を除外した 19 問平均でも、Fork は `k=8, off` で **+31.5%**（`256.4` vs `195.0 tok/s`）・`k=6, precise` で **+60.2%**（`312.3 tok/s`）を維持します。また `v0.9.0` は短プロンプトをデコード窓へ折り畳む（`--short-read`）ため、Part 1 の短文 Prefill は比較から除外し Part 2 長文で比較しています。正答数は独自 20 問 × 3 シードの結果であり、**汎用的な性能向上や非劣性の証明ではありません**。
+- **開始時の GPU Expert スロット数**（`k=8, off`）は Part 1 の 3 シードで Fork が 3,726–3,736、公式 `v0.9.0` が 3,387–3,397、Part 2 ではそれぞれ 3,728 と 3,389 でした。いずれも同じ条件で比べると **+339 スロット** です。
+- **長文（16k / 32k・各 3 ラウンド連続）**：全 3 構成とも **6/6（100%）正答**。低 pinned 自動 Prefill 上限（`16384` tokens → 32k で `11008 × 3` 自動分割）により、32k Prefill は `v0.9.0` と同等〜微増（3 回平均 **11,645 / 11,790** vs **11,351 tok/s**）へ回復しました。総完了時間（Wall）は **`k=6, precise`** が両長文で `v0.9.0` を上回り（16k 平均 **3.45 vs 4.10 s**・中央値 **3.21 vs 3.84 s**、32k 平均 **3.84 vs 3.96 s**・中央値 **3.80 vs 3.89 s**）、**`k=8, off`** は 16k で優位（平均 **3.88 vs 4.10 s**）・32k では長文 Decode 差（`176.2` vs `215.0 tok/s`）により `v0.9.0` に譲りました（平均 **4.51 vs 3.96 s**）。なお 16k Prefill は `v0.9.0` が優位（R1 を含む 3 ラウンド平均で `9,453` vs `7,387 tok/s`）です。
 - **単一プロセスでの動的 VRAM / RAM 伸縮・全部入り実証（再ロード 0 回）**：
   - VRAM **+1,536 MiB** を 119.0 ms で解放し、280.8 ms で **Expert キャッシュスロット数 `3,654 / 3,658`（スロット数復帰率 99.89%）** まで復帰（復帰後プローブ `264.0 tok/s` PASS）。
   - **推論中 `RAM_MID_GROW` を 2 回適用**（Mode B・各 64 MiB・37 Expert ずつ、自動ガード `want=96, guarded=96, auto=1`、開始停止 **6.12 / 4.94 ms**・publish 停止 **8.64 / 6.20 ms**、両回とも自然 `stop`・正答確認済み）。
@@ -49,7 +50,7 @@ python -m pip install -r requirements.txt
 .\bin\basalt.exe serve .\models\model.basalt --alias demo --max-running 1 --max-context 65536 --kv int8 --drafter dflash2 --spec 8 --suffix-draft 0 --resident-experts --resident-budget-gib 1.0 --vram-elastic --vram-reserve-mib 1536 --adapt-swaps 160 --expert-count 8 --expert-norm none --exp "elastic_kv_vram=1,solo_stage=0,df_rule=0,hc_pf_next=1,head_pf=8,commit_early=1,nvfp4_tc_mix=1,ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25"
 ```
 
-空きメモリが少ないときはコンテキスト長を下げてください。`POST /v1/ram/grow` を使う場合は起動時に `--api-key <key>` を付け、リクエストで `Authorization: Bearer <key>` を渡します。以降は別の PowerShell で順に実行し、起動ログのサーバー URL を入力します。
+メモリが足りない場合は `--max-context` を下げてください。以降の例は別の PowerShell で順に実行します。起動時に `--api-key <key>` を付けた場合は、例を実行する前にそのウィンドウの `$env:BASALT_API_KEY` に同じキーを設定してください。認証なしの場合は未設定のままにします。起動時に表示されるループバック URL を入力します。
 
 ## 1. アイドル時に Expert 数を変える
 
@@ -59,9 +60,13 @@ python -m pip install -r requirements.txt
 
 ```powershell
 $base = Read-Host 'Server URL without trailing slash'
-Invoke-RestMethod "$base/v1/status"
+$headers = @{}
+if ($env:BASALT_API_KEY) {
+    $headers.Authorization = "Bearer $env:BASALT_API_KEY"
+}
+Invoke-RestMethod "$base/v1/status" -Headers $headers
 function Send-BasaltRequest($route, $body) {
-    Invoke-RestMethod "$base$route" -Method Post -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 6)
+    Invoke-RestMethod "$base$route" -Headers $headers -Method Post -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 6)
 }
 Send-BasaltRequest '/v1/expert' @{expert_count=6; expert_norm='token_alpha'}
 ```
@@ -99,7 +104,7 @@ Send-BasaltRequest '/v1/ram' @{resident_budget_mib=1024; if_idle=$true}
 ```
 
 - **推論中 RAM 縮小（`RAM_MID`）**：`mid_decode: true` を付けるとデコード窓の末尾で動的 RAM を縮小し、完了した遅延解放は実パイプの `RAM_FREE` 通知により追加コマンドなしで自動反映されます。
-- **推論中 RAM 拡張（`POST /v1/ram/grow`）**：`--api-key` と `--exp ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25`（DFlash2 `spec=8` は 64 MiB 刻み、`spec=0` は 64/128/256 MiB）で起動すると、4 軸の安全床（物理 RAM・Commit・DXGI・NVML VRAM）を守りながら推論の裏で SSD Expert を段階ロードできます。`adapt_tier_aware=1` 下では `ram_grow_bg_guard_swaps` が自動で `ssd_cap × 2`（`96`）＋候補枯渇時の段階縮小フォールバックとなり、明示指定時は旧互換を維持します。部分指定・不整合なフラグには起動時に 1 回警告を出します。
+- **推論中 RAM 拡張（`POST /v1/ram/grow`）**：`--api-key` 認証、ループバックでの直接接続、単一エンジンが必要です。対象の推論実行中に `GET /v1/status` の `ram` から `engine_id`・`request_epoch`・`slot_epoch` を取得し、その推論が終わる前に `delta_mib=64` とともに送信します。`--exp ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25`（DFlash2 `spec=8` は 64 MiB 刻み、`spec=0` は 64/128/256 MiB）で起動すると、4 軸の安全床（物理 RAM・Commit・DXGI・NVML VRAM）を守りながら推論の裏で SSD Expert を段階ロードできます。`adapt_tier_aware=1` 下では `ram_grow_bg_guard_swaps` が自動で `ssd_cap × 2`（`96`）＋候補枯渇時の段階縮小フォールバックとなり、明示指定時は旧互換を維持します。部分指定・不整合なフラグには起動時に 1 回警告を出します。
 - **異常時の安全停止**：DMA 失敗時は変更を巻き戻し、致命的な CUDA エラーを記録して後続処理を拒否します。`--no-autoload` では `POST /load` に監督プロセス発行の使い切り HMAC トークンが必要です。[運用と負荷制御](docs/running.md) を参照してください。
 
 ## 出典とライセンス
