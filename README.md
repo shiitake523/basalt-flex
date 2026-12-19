@@ -1,114 +1,116 @@
-<p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
+# Basalt-Flex for Windows on 12 GiB GPUs (Source Preview)
 
-Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
-on an NVIDIA Blackwell GPU (sm_120) on Linux and Windows x64, and on the DGX Spark (GB10, Arm64), with what does not fit in VRAM
-(the experts of a mixture-of-experts model) in system RAM, and optionally on more GPUs. The server speaks the OpenAI and Anthropic APIs. Website: [basalt.jgulfo.com](https://basalt.jgulfo.com).
+This is an unofficial fork of [jesdga95/basalt](https://github.com/jesdga95/basalt), the MIT-licensed inference engine by Jesús Gulfo. It extends Basalt `v0.7.1` (`7f065b40`) for Qwen4 MoE (`qwen4exp`) on Windows 11 with a 12 GiB GPU (RTX 5070) and 32 GiB of RAM, incorporating selected safety and performance backports through upstream `v0.9.0`.
 
-<p align="center"><img src="docs/img/frontend.gif" alt="The Basalt web UI while a reply streams" width="720"></p>
+[日本語](README_JA.md) · [Benchmarks and limitations](docs/FORK_BENCHMARKS.md) · [Original README](https://github.com/jesdga95/basalt/blob/7f065b409ba365db6a44ad12d9b7e2fac203439d/README.md)
 
-**Help wanted:** spare Blackwell compute for testing? See [Contributing](CONTRIBUTING.md#other-ways-to-help).
+## Verification scope
 
-Questions, help or just hanging out: join the [Discord](https://discord.gg/HMakYWw9G6).
+- **Verified on this published revision (`qwen4exp`, Windows 11, RTX 5070 12 GiB, 32 GiB RAM, single active request):**
+  - Full 3-seed × 12-condition speed/accuracy comparison against the official prebuilt Windows release of upstream **Basalt `v0.9.0` (`1db71e3f`)** on a custom 20-task suite (720 responses).
+  - 16k and 32k long-context extraction across 3 consecutive rounds with elastic KV and low-pinned auto-prefill capping enabled.
+  - Single-process live VRAM/RAM resizing (`/v1/vram`, `/v1/ram`), background mid-decode RAM growth (`POST /v1/ram/grow`, Mode B under DFlash2 `spec=8` with automatic tier-aware guard), mid-decode RAM shrink (`RAM_MID`), zero-command `RAM_FREE` deferred-free completion notices, busy HTTP 409 guard, and idle expert-count round-trip switching (`8 → 6 → 4 → 8`) with zero model reloads.
+  - DFlash2 phase-boundary sampling (`thinking_sampling` / `answer_sampling`) and CPU/CUDA parity regression suites (134 CTest CPU tests, 49 GPU parity/regression targets, 393/394 Python `serve` unit tests; the 1 skipped check is the extensionless `bin/basalt` lookup on Windows, verified separately against `bin/basalt.exe` with 115/115 flags matching).
+- **Not verified as part of this published release:**
+  - Long-duration autonomous memory arbitration, concurrent multi-request serving (`--max-running > 1`), or simultaneous coexistence with external GPU applications / multimodal retrieval pipelines.
+  - General model-quality improvement or non-inferiority across standardized public leaderboards.
 
-<p align="center">
-  <a href="https://github.com/sponsors/jesdga95"><img src="assets/donate/github.svg" height="44" alt="Sponsor on GitHub"></a>
-  <a href="https://ko-fi.com/jesdga"><img src="assets/donate/kofi.svg" height="44" alt="Support on Ko-fi"></a>
-  <a href="https://paypal.me/jesdga"><img src="assets/donate/paypal.svg" height="44" alt="Donate on PayPal"></a>
-</p>
+## Measured highlights (3-seed comparison vs. official upstream `v0.9.0`)
 
-## Requirements
+Measured on Windows 11, Core i7-14700, RTX 5070 (12 GiB), 32 GiB RAM with Qwen4-35B-A3B-Uncensored-NVFP4, DFlash2 (`spec=8`), `ctx=65536` INT8 KV, `resident-budget-gib=1.0`, `vram-reserve-mib=1536`, `reasoning_effort=high`, and 20 custom high-difficulty tasks repeated over 3 seeds (`42, 101, 202` = 60 tasks/condition). Shared upstream-supported `--exp` flags (`hc_pf_next=1,head_pf=8,commit_early=1`) were aligned on both binaries; the fork enabled its published fork-only flags (`elastic_kv_vram=1,solo_stage=0,df_rule=0,nvfp4_tc_mix=1,ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25`) and default-on tier-aware swapping. Zero task errors, zero CUDA errors, and zero unintended graph recaptures across all 720 Part 1 responses.
 
-- Linux x86-64 with AVX2, or Windows 10 1903+ x64, with an NVIDIA Blackwell GPU (compute capability 12.0) ([platforms](docs/platforms.md)).
-- Or a DGX Spark or another GB10 machine: Linux Arm64 with its integrated Blackwell GPU (12.1) ([Arm64](docs/arm64.md)).
-- Or an RTX Spark laptop: Windows on Arm with the N1X's integrated Blackwell GPU (12.1), built from source ([Arm64](docs/arm64.md#windows-on-arm)).
-- CUDA 13.
-- CMake 3.24+, GCC 13+ (Linux), Python 3.12+, and enough system RAM for the experts that do not fit in VRAM.
-- The prebuilt Linux archives need glibc 2.38 and a libstdc++ with `GLIBCXX_3.4.32` (GCC 13's), so they do not run on Ubuntu 22.04 (glibc 2.35). Build from source or use the container image there ([platforms](docs/platforms.md#release-archives)).
+| Configuration | Pass (60) | Decode mean | vs. `v0.9.0` | Token-weighted | Wall / run | s / correct | Notes |
+|---|---:|---:|---:|---:|---:|---:|---|
+| Official `v0.9.0` (`k=8, off`) | 42/60 (70.0%) | 189.7 tok/s | baseline | 196.8 tok/s | 251.2 s | 17.94 | Prebuilt `v0.9.0` (`1db71e3f`), shared `--exp` |
+| Fork `k=8, off` | 42/60 (70.0%) | 255.7 tok/s | +34.8% | 265.3 (+34.8%) | 173.3 s | 12.38 | Published fork config, same sampling |
+| **Fork `k=6, precise` (`token_alpha`)** | **42/60 (70.0%)** | **310.9 tok/s** | **+63.9%** | **321.1 (+63.2%)** | **163.0 s** | **11.65** | Best overall efficiency (-35.1% s/correct) |
+| Fork `k=4, balanced` (`token_alpha`) | 46/60 (76.7%) | 325.4 tok/s | +71.6% | 321.4 (+63.3%) | 226.6 s | 14.78 | Highest score in this suite; longer traces |
+| Fork `k=4, precise` (`token_alpha`) | 41/60 (68.3%) | 343.3 tok/s | +81.0% | 347.4 (+76.5%) | 205.6 s | 15.05 | Fastest decode; longer traces |
+| Fork `k=12, precise` (`token_alpha`) | 34/60 (56.7%) | 208.3 tok/s | +9.8% | 218.3 (+11.0%) | 175.7 s | 15.50 | Experimental (`k=12/16` reduced accuracy) |
 
-## Quick start
+- **How to read the table:** Speed deltas reflect the **published fork configuration as a whole** (including fork-only Windows AVX2/VNNI NVFP4 CPU kernels, elastic KV freeing ~340–400 additional GPU expert slots, and tier-aware swapping), not the isolated effect of a single change. Excluding `M1` (where `v0.9.0` showed ~10 s cold TTFT across all 3 seeds), the 19-task mean decode remains **+31.5%** at `k=8, off` (`256.4` vs. `195.0 tok/s`) and **+60.2%** at `k=6, precise` (`312.3 tok/s`). Official `v0.9.0` folds short prompts into decode windows (`--short-read`), so short-prompt prefill rates are omitted from Part 1 and compared cleanly on long contexts in Part 2. Pass counts come from a custom 20-task × 3-seed suite and do **not** prove general capability improvement or non-inferiority.
+- **Long context (16k / 32k, 3 consecutive rounds each):** All three tested configurations passed **6/6 (100%)**. Low-pinned bare `--prefill auto` capping (`16384` tokens → `11008 × 3` at 32k) brought Fork 32k prefill to parity/slightly above `v0.9.0` (3-round mean **11,645 / 11,790** vs. **11,351 tok/s**). For total wall time, **`k=6, precise`** beat `v0.9.0` on both lengths (16k mean **3.45 vs. 4.10 s**, median **3.21 vs. 3.84 s**; 32k mean **3.84 vs. 3.96 s**, median **3.80 vs. 3.89 s**). **`k=8, off`** was faster at 16k (mean **3.88 vs. 4.10 s**) and slower at 32k (mean **4.51 vs. 3.96 s**) due to lower long-context decode (`176.2` vs. `215.0 tok/s`), while `v0.9.0` kept higher warmed 16k prefill (mean `9,453` vs. `7,387 tok/s`).
+- **Single-process elasticity & all-in-one verification (0 reloads):**
+  - Freed **+1,536 MiB** NVML VRAM in 119.0 ms and restored **3,654 / 3,658 expert-cache slots (99.89% slot-count recovery)** in 280.8 ms (post-recovery probe `264.0 tok/s`, PASS).
+  - Applied **two mid-decode `RAM_MID_GROW` expansions** (Mode B, 64 MiB each, 37 experts per grow, `use_permille=997`, automatic `guard_swaps=96`, start pauses **6.12 / 4.94 ms**, publish pauses **8.64 / 6.20 ms**, both natural `stop` and verified correct).
+  - Switched active routed experts **`8 → 6 → 4 → 8`** in **231.4 / 241.3 / 252.8 ms** on the same process (`3,654` slots preserved, 24 planned switch graph rebuilds, 0 unexpected inference recaptures, all probes PASS).
+  - Expanded RAM by **+8,008 MiB** (`10,239 MiB` resident, `0.0%` SSD misses), rejected busy `if_idle=true` with HTTP 409, shrank **-2,134 MiB** mid-decode via `RAM_MID` (`1` decode boundary, `41.3 ms` max pause), observed `ram_pending_free_mib` drop **`1,628 → 0 MiB`** via real-pipe `RAM_FREE` notice with **0 subsequent memory commands**, and shrank to the exact fixed floor (**`2,105 MiB`**, `ram_resident == ram_physical == ram_fixed`, `0 MiB` dynamic, process WS `-6,814 MiB`).
 
-Prebuilt Linux (x64 and Arm64) and Windows archives are attached to each [release](https://github.com/jesdga95/basalt/releases) ([what they need](docs/platforms.md#release-archives)); otherwise build from source:
+See [docs/FORK_BENCHMARKS.md](docs/FORK_BENCHMARKS.md) for all 12 conditions, per-category scores, methodology, earlier ablations, and limitations.
 
-```sh
-git clone https://github.com/jesdga95/basalt && cd basalt
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=all
-cmake --build build -j                  # bin/basalt, bin/basalt-bench, bin/basalt-probe, bin/basalt-vision
-                                        # Windows: add -G Ninja to the first line, from an x64 VS 2022 prompt ([platforms](docs/platforms.md#building-on-windows))
-                                        # -DBASALT_MODELS is required: all, or the ids of the models you want, such as -DBASALT_MODELS=qwen4exp ([building](docs/building.md#building-only-some-models))
-pip install -r requirements.txt
-hf download jesdga/Qwen3.8-Flash-Next-Basalt Qwen3.8-FN-NVFP4-DQ6_K.basalt --local-dir models
+## Build and run
+
+Use an x64 VS 2022 Developer PowerShell with MSVC 19.44+, Ninja, CMake 3.24+, CUDA 13.0, and an active Python 3.12+ environment. Supply a compatible [Qwen4 pack with DFlash2](docs/models/qwen4-35b-a3b.md) as `models/model.basalt`. The repository ships neither weights nor CUDA DLLs.
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBASALT_MODELS=qwen4exp
+cmake --build build --parallel
+python -m pip install -r requirements.txt
+.\bin\basalt.exe serve .\models\model.basalt --alias demo --max-running 1 --max-context 65536 --kv int8 --drafter dflash2 --spec 8 --suffix-draft 0 --resident-experts --resident-budget-gib 1.0 --vram-elastic --vram-reserve-mib 1536 --adapt-swaps 160 --expert-count 8 --expert-norm none --exp "elastic_kv_vram=1,solo_stage=0,df_rule=0,hc_pf_next=1,head_pf=8,commit_early=1,nvfp4_tc_mix=1,ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25"
 ```
 
-Put the settings in `basalt_config.json`:
+Reduce `--max-context` if you run out of memory. To call `POST /v1/ram/grow`, start the server with `--api-key <key>` and send `Authorization: Bearer <key>`. Run the remaining examples in order in a second PowerShell window and enter the server URL printed at startup.
 
-```json
-{
-  "version": 2,
-  "models": [{ "model": "models/Qwen3.8-FN-NVFP4-DQ6_K.basalt", "gpu": "0,1", "gpu-mode": "peer", "kv": "int8" }],
-  "engine": { "resident-experts": true },
-  "server": { "port": 8080 }
+## 1. Switch routed experts between requests
+
+Start at the trained count of 8. Try 6 (`token_alpha`) for the best measured speed/efficiency trade-off on 12 GiB GPUs, or 4 for higher decode throughput, then verify quality on your own prompts. Counts 12 and 16 are experimental (`k=12/16` reduced accuracy in 3-seed testing). Query `GET /v1/status` for `expert_switch`, `allowed_expert_counts`, `expert_count` and `expert_norm`.
+
+```powershell
+$base = Read-Host 'Server URL without trailing slash'
+Invoke-RestMethod "$base/v1/status"
+function Send-BasaltRequest($route, $body) {
+    Invoke-RestMethod "$base$route" -Method Post -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 6)
 }
+Send-BasaltRequest '/v1/expert' @{expert_count=6; expert_norm='token_alpha'}
 ```
 
-```sh
-bin/basalt serve --config basalt_config.json
+`POST /v1/expert` returns 409 while busy (including during an active `RAM_MID_GROW`). A switch takes ~200–250 ms in recorded runs. It keeps weights loaded, clears KV, GDN and DFlash2 state, and rebuilds count-dependent workspaces and graphs. Resend the conversation after switching. Repeating the current settings is a no-op.
+
+At startup use `--expert-count 6 --expert-norm token_alpha` for the same choice. With normalized routing, `none` divides by the selected top-k probability mass; `token_alpha` uses the trained top-eight mass with a numerical floor, leaves the shared expert unchanged, and takes the original path at `k=8`.
+
+## 2. Sample reasoning and answers separately
+
+Phase sampling is off unless requested. Check `phase_sampling` in status. The example uses the **precise** recipe (`T=0.6` thinking, greedy answers) from the 3-seed benchmark. For **balanced**, set thinking temperature to 1.0 and answer temperature to 0.2 with `top_p=0.9` and `top_k=20`. These names describe recipes, not API fields.
+
+```powershell
+$phase = @{
+    model='demo'
+    thinking_sampling=@{temperature=0.6; top_p=0.95; top_k=20}
+    answer_sampling=@{temperature=0.0}
+}
+$prompt = 'Give a short proof that the square of an odd number is odd.'
+Send-BasaltRequest '/v1/chat/completions' ($phase + @{messages=@(@{role='user'; content=$prompt})})
+Send-BasaltRequest '/v1/responses' ($phase + @{input=$prompt})
+Send-BasaltRequest '/v1/expert' @{expert_count=8; expert_norm='none'}
 ```
 
-The server listens on 127.0.0.1. Every setting: [configuration](docs/configuration/index.md). More examples:
-[example configurations](docs/configuration/examples.md).
+The model must encode `</think>` as one token. DFlash2 truncates the speculative window at that boundary before committing, keeping grammar, KV, GDN and RNG state aligned with accepted tokens. With thinking off, sampling starts in the answer phase. Keep `seed` at request level.
 
-## Models
+## 3. Limit SSD traffic and cap low-pinned prefill loans
 
-| Model | Context | Drafter | Images | Pack | Precision |
-|---|---|---|---|---|---|
-| [Qwen3.8-Flash-Next](docs/models/qwen38-flash-next.md) | 262K, longer with YaRN | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | [precision](docs/precision/qwen38-flash-next.md) |
-| [DeepSeek-V4.1-Flash](docs/models/deepseek41.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/DeepSeek-V4.1-Flash-1017-Basalt) | [precision](docs/precision/deepseek41.md) |
-| [Qwen3.8-27B](docs/models/qwen38-27b.md) | 262K | DFlash 2 | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.8-27B-Basalt) | [precision](docs/precision/qwen38-27b.md) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | 1M | DFlash 2, MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) | [precision](docs/precision/qwen4-35b-a3b.md) |
-| [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md) | 262K | MTP | yes | [Hugging Face](https://huggingface.co/jesdga/Qwen3.6-35B-A3B-Basalt) | [precision](docs/precision/qwen36-35b-a3b.md) |
-| [Hy4-flash](docs/models/hy4-flash.md) | 1M | DFly2 | yes | [Hugging Face](https://huggingface.co/jesdga/Hy4-flash-Basalt) ([hybrids](docs/models/hy4-flash.md#community-hybrid-packs)) | [precision](docs/precision/hy4-flash.md) |
-| [Inkling 2 Mini](docs/models/inkling2.md) | 1M | DSpark | yes | [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) | [precision](docs/precision/inkling2.md) |
-| [ERNIE-5.5-Flash](docs/models/ernie55.md) | 1M | DSpark | no | [Hugging Face](https://huggingface.co/florian862-art/ERNIE-5.5-Flash-Preview-Basalt) | [precision](docs/precision/ernie55.md) |
-| [Gemma 4](docs/models/gemma4.md) | 262K | assistant drafter | 26B A4B and 31B | [Hugging Face](https://huggingface.co/jesdga/Gemma-4-Basalt) | [precision](docs/precision/gemma4.md) |
-| [GLM-5.3-Flash](docs/models/glm-5-3-flash.md) | the pack's own | next-n, off by default | no | [convert from Unsloth's GGUFs](docs/models/glm-5-3-flash.md#pack) | [precision](docs/models/glm-5-3-flash.md#against-the-bf16-reference) |
+- **Tier-aware swapping (on by default):** Hysteresis favors RAM-resident candidates over expensive SSD promotions, with two-pointer victim pairing and `adapt_ssd_cap=48` per round. Override with `--exp adapt_ssd_cap=32` or restore legacy behavior with `--exp adapt_tier_aware=0`.
+- **Low-pinned auto-prefill cap (on by default for bare `--prefill auto`):** On a single GPU where fewer than 50% of off-VRAM expert bytes are page-locked in RAM, bare `--prefill auto` caps the auto chunk ceiling at `16384` tokens to avoid excessive pageable H2D cache refills during 32k+ prompts. Explicit `--prefill auto:N` or `--prefill N` is never overridden; set `--exp prefill_low_pin_cap=0` to disable.
 
-Every model reads documents (PDF, text), and its drafter is on by default unless the table says otherwise.
+## 4. Share memory, grow RAM mid-decode, and fail closed
 
-All models compared, with each one's context limit, flags and cards: [models](docs/models/index.md).
+```powershell
+Send-BasaltRequest '/v1/vram' @{reserve_mib=1536}
+Send-BasaltRequest '/v1/ram' @{resident_budget_mib=1024; if_idle=$true}
+```
 
-## Video
+- **Mid-decode RAM shrink (`RAM_MID`):** `POST /v1/ram` with `mid_decode: true` shrinks dynamic RAM regions at decode-window boundaries while keeping the request running; completed deferred frees report automatically via real-pipe `RAM_FREE` notices without needing another command.
+- **Mid-decode RAM growth (`POST /v1/ram/grow`):** When started with `--api-key` and `--exp ram_mid_grow=1,ram_mid_grow_spec=1,ram_grow_bg=2,ram_grow_bg_min_use_pct=25` (DFlash2 `spec=8`, 64 MiB chunks; or `spec=0` for 64/128/256 MiB), an authorized client can submit `@{engine_id=...; request_epoch=...; slot_epoch=...; delta_mib=64}` from `/v1/status` (`ram`) to stage hot SSD experts off the decode thread and publish them at a drained window boundary while respecting 4-axis safety floors (RAM, Commit, DXGI, NVML VRAM). Under `adapt_tier_aware=1`, `ram_grow_bg_guard_swaps` automatically defaults to `ssd_cap * 2` (`96`) with starvation retry; explicit values keep exact legacy behavior. Partial or mismatched `ram_mid_grow*` flags emit a single startup warning.
+- **Fail-closed safety:** Failed adaptive DMA triggers rollback, a fatal CUDA error latches and blocks further work, and `--no-autoload` gates `POST /load` with one-use HMAC tokens. See [memory controls and the load gate](docs/running.md).
 
-Qwen4-35B-A3B, Qwen3.8-Flash-Next and Qwen3.8-27B read video; DeepSeek, Hy4-flash, Inkling 2 Mini, ERNIE-5.5-Flash, Gemma 4 and GLM-5.3-Flash do not. A video is named like an image in a chat message, and needs
-`--vision` and FFmpeg on the machine. Flash-Next decodes frames on the GPU with NVDEC; the 27B decodes them on the CPU.
-How a request names a video, and the limits: [video](docs/running.md#video).
+## Origins and license
 
-## Documentation
+Copyright (c) 2026 Jesús Gulfo. This fork retains the upstream MIT license and notices. Upstream GitHub Actions workflows and composite actions were removed from this fork; `.github/FUNDING.yml` is intentionally kept unchanged so sponsorship links point directly to the upstream Basalt author (`jesdga95`).
 
-- **Run:** [running](docs/running.md), [configuration](docs/configuration/index.md), [models and the router](docs/configuration/models.md),
-  [sampling](docs/configuration/sampling.md), [image sources](docs/configuration/image-sources.md),
-  [documents](docs/configuration/documents.md),
-  [diagnostics](docs/configuration/diagnostics.md), [basalt-probe](docs/probe.md), [platforms](docs/platforms.md).
-- **Models:** [models](docs/models/index.md), [Flash-Next](docs/models/qwen38-flash-next.md), [DeepSeek](docs/models/deepseek41.md),
-  [Qwen3.8-27B](docs/models/qwen38-27b.md), [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md), [Qwen3.6-35B-A3B](docs/models/qwen36-35b-a3b.md), [Hy4-flash](docs/models/hy4-flash.md), [Inkling 2 Mini](docs/models/inkling2.md),
-  [ERNIE-5.5-Flash](docs/models/ernie55.md), [Gemma 4](docs/models/gemma4.md),
-  [the `.basalt` file](docs/model-file.md), [file format changes](docs/basalt-file-changelog.md).
-- **Quality:** [precision](docs/precision/index.md), [method](docs/precision/quality-suite.md).
-- **Build and develop:** [building](docs/building.md), [adding a model](docs/architecture/adding-a-model.md), [community runs](docs/community.md),
-  [changelog](docs/changelog/index.md), [contributing](CONTRIBUTING.md).
+Selected fixes and Qwen4 optimizations incorporated from [jesdga95/basalt](https://github.com/jesdga95/basalt):
+- Core/P7 backports: [0d788e5a](https://github.com/jesdga95/basalt/commit/0d788e5aad0853c6c64ae34d3b0d1d24f31d2a15), [0d61bea7](https://github.com/jesdga95/basalt/commit/0d61bea73a034589a2e6c376fade515d32302c50), [80b9e531](https://github.com/jesdga95/basalt/commit/80b9e531f6c62ac4a2ca9a44adde1b8c52eae43d).
+- Safety backports (`v0.7.2`–`v0.9.0`): [a3df5333](https://github.com/jesdga95/basalt/commit/a3df53336497a3665cd44c4be17549a69596e2ab), [4c428c48](https://github.com/jesdga95/basalt/commit/4c428c48f732f55b487a0b30689f13f8c934cf0f), [6fac32c4](https://github.com/jesdga95/basalt/commit/6fac32c42488e0fb92eb20a551089ff411fb62c8), [e2f13755](https://github.com/jesdga95/basalt/commit/e2f13755095d7883a490163f0adcceb1f6c275fa), [6b27be6b](https://github.com/jesdga95/basalt/commit/6b27be6b2a36c7bd26e6d7637e91ae0309983fd6), [edbfb942](https://github.com/jesdga95/basalt/commit/edbfb9420b0dd645a6450ba6ae40431ca461ec99), [2aa1cd51](https://github.com/jesdga95/basalt/commit/2aa1cd51fb34f6f65b1eeb0e96a6c19e94245c24), [9029e2f4](https://github.com/jesdga95/basalt/commit/9029e2f41a0c9c18cf7d12e7b693e2ec22813bd5).
+- Performance backports (`v0.7.2`–`v0.9.0`): [a5b10b48](https://github.com/jesdga95/basalt/commit/a5b10b487695d487f7f9069510b37aed53c88fc0), [1692f0b8](https://github.com/jesdga95/basalt/commit/1692f0b8024ae0b58011380e47706cef48c6cd52), [61a5d094](https://github.com/jesdga95/basalt/commit/61a5d094a0a8ca37a654e5d84d253746058430b8), [402894d2](https://github.com/jesdga95/basalt/commit/402894d2f0c70301fc6bd1adf58d6350bb40f645), [2ec1fc55](https://github.com/jesdga95/basalt/commit/2ec1fc55a052b36745c7366132986fcbcd3c4b9f), [782ad301](https://github.com/jesdga95/basalt/commit/782ad301870ffbb3c435694ff10961037a8f00d9), [cbce76dc](https://github.com/jesdga95/basalt/commit/cbce76dc88906953d61be963c754a94f1d1860b9), [e11e3d5b](https://github.com/jesdga95/basalt/commit/e11e3d5bfe82f79a2e51f8ce56d8fd03e914eff1), [0122dec3](https://github.com/jesdga95/basalt/commit/0122dec33a4992302d44dfd0a0caf9b38f0d70ba), [ead82fcd](https://github.com/jesdga95/basalt/commit/ead82fcd94d6d1c22c3ccdf876e74e3735a4faf7), [007731b7](https://github.com/jesdga95/basalt/commit/007731b70f02ef0e036abf8fd9b6dc5301442f4c), [d77a9777](https://github.com/jesdga95/basalt/commit/d77a97776e45af676945f3bd8df5d1d20811bc46).
 
-## Credits
+The C++/CUDA routing correction follows Ebing & Glavaš, [Watch Your Norms: On Test-Time Expert Reduction in Multilingual MoEs](https://aclanthology.org/2026.emnlp-main.2389/) (EMNLP 2026). Increasing the count beyond training is a separate experiment. See the [related discussion](https://gist.github.com/namastex888/89d6b67857b793d7cd961258d286dedc). No Gist code or paper PDF is distributed here.
 
-- **Code:** [Strata](https://github.com/Niko1221/Strata), the project Basalt forks (MIT); [Infernix](https://github.com/Wallawalla47/Infernix)
-  (Ian Ranson and contributors, Apache-2.0), whose kernels are adapted; [ggml and llama.cpp](https://github.com/ggml-org/llama.cpp)
-  (MIT); and [NInfer](https://github.com/Neroued/ninfer) (Neroued and contributors, Apache-2.0), whose FP8, int8 and expert
-  kernels are adapted. Licences: [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
-- **Models:** [Qwen](https://huggingface.co/Qwen), [DeepSeek](https://huggingface.co/deepseek-ai), [Tencent](https://huggingface.co/tencent) (Hy4-flash), Thinking Machines Lab (Inkling 2 Mini), [Baidu](https://huggingface.co/baidu) (ERNIE-5.5-Flash) and [Google](https://huggingface.co/google) (Gemma 4), under the licences on their cards;
-  [Unsloth](https://huggingface.co/unsloth)'s GGUFs; [NVIDIA](https://huggingface.co/nvidia)'s NVFP4 checkpoints;
-  [QUASAR-QAT](https://huggingface.co/QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4)'s NVFP4 27B (Apache-2.0); [z-lab](https://huggingface.co/z-lab/Qwen3.8-27B-DFlash2)'s DFlash 2 drafter.
-
-Thank you to everyone who has [contributed](https://github.com/jesdga95/basalt/graphs/contributors) or
-[sponsored](https://github.com/sponsors/jesdga95) the project.
-
-## License
-
-MIT, see [LICENSE](LICENSE).
+[MIT](LICENSE) · [Third-party notices](THIRD_PARTY_LICENSES) · [Upstream](https://github.com/jesdga95/basalt) · [Configuration](docs/configuration/index.md)
