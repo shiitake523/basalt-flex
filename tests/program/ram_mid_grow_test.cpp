@@ -145,6 +145,109 @@ int main() {
         for (uint64_t w : {0, 32, 63, 65, 128, 256, 512}) CHECK(!GrowSpecCaps::width_ok(w));
         std::printf("DFlash2 capability: %zu broken facts refused in modes A and B; ram_grow_bg 1 -> A, 2 -> B, "
                     "0 and others refused; 64 MiB only\n", breaks.size());
+
+        // P3: startup warning helper for partial / inconsistent RAM_MID_GROW flags
+        using basalt::core::grow_config_warning;
+        // All flags 0 -> silent
+        {
+            GrowSpecCaps silent = ok;
+            silent.mid_grow = silent.mid_grow_spec = silent.grow_bg = 0;
+            CHECK(grow_config_warning(silent, false, false, false).empty());
+        }
+        // DFlash2 spec=8 Mode A & Mode B active -> silent
+        CHECK(grow_config_warning(ok, false, false, false).empty());
+        CHECK(grow_config_warning(ok_b, false, false, false).empty());
+        // spec=0 decode_grow active -> silent
+        {
+            GrowSpecCaps spec0 = ok;
+            spec0.mid_grow = 1;
+            spec0.mid_grow_spec = 0;
+            spec0.grow_bg = 0;
+            spec0.dflash2 = false;
+            spec0.spec = 1;
+            CHECK(grow_config_warning(spec0, true, true, true).empty());
+            for (int mode : {1, 2}) {
+                spec0.grow_bg = mode;
+                CHECK(grow_config_warning(spec0, true, true, true).empty());
+                CHECK(basalt::core::plain_growth_mode(spec0.grow_bg) == mode);
+            }
+            spec0.mid_grow_spec = 1;
+            CHECK(grow_config_warning(spec0, true, true, true).find("ignores ram_mid_grow_spec") != std::string::npos);
+            spec0.mid_grow_spec = 0;
+            spec0.grow_bg = 3;
+            const auto msg = grow_config_warning(spec0, true, true, true);
+            CHECK(msg.find("invalid ram_grow_bg") != std::string::npos && msg.find("disabled") == std::string::npos);
+            for (double bad : {1.5, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(), 1e100}) {
+                spec0.grow_bg = bad;
+                CHECK(basalt::core::plain_growth_mode(bad) == 0);
+                const auto warning = grow_config_warning(spec0, true, true, true);
+                CHECK(warning.find("invalid ram_grow_bg") != std::string::npos);
+                if (bad == 1.5) CHECK(warning.find("ram_grow_bg=1.5") != std::string::npos);
+                if (std::isnan(bad)) CHECK(warning.find("nan") != std::string::npos);
+                auto invalid = ok;
+                invalid.mid_grow = bad;
+                CHECK(grow_config_warning(invalid, false, false, false).find("invalid ram_mid_grow ") != std::string::npos);
+                invalid = ok;
+                invalid.mid_grow_spec = bad;
+                CHECK(grow_config_warning(invalid, false, false, false).find("invalid ram_mid_grow_spec") != std::string::npos);
+            }
+        }
+        // ram_mid_grow_spec=1 alone (missing ram_mid_grow=1 and ram_grow_bg=1|2) -> warns
+        {
+            GrowSpecCaps partial = ok;
+            partial.mid_grow = 0;
+            partial.grow_bg = 0;
+            const std::string w = grow_config_warning(partial, false, false, false);
+            CHECK(!w.empty());
+            CHECK(w.find("missing ram_mid_grow=1") != std::string::npos);
+            CHECK(w.find("requires ram_grow_bg=1|2") != std::string::npos);
+        }
+        // Missing ram_grow_bg=1|2 under DFlash2 -> warns
+        {
+            GrowSpecCaps no_bg = ok;
+            no_bg.grow_bg = 0;
+            const std::string w = grow_config_warning(no_bg, false, false, false);
+            CHECK(!w.empty() && w.find("requires ram_grow_bg=1|2") != std::string::npos);
+        }
+        // DFlash2 active with ram_mid_grow=1,ram_grow_bg=2 but missing ram_mid_grow_spec=1 -> warns
+        {
+            GrowSpecCaps no_spec_flag = ok_b;
+            no_spec_flag.mid_grow_spec = 0;
+            const std::string w = grow_config_warning(no_spec_flag, false, false, false);
+            CHECK(!w.empty() && w.find("missing ram_mid_grow_spec=1") != std::string::npos);
+        }
+        // spec != 8 -> warns
+        {
+            GrowSpecCaps bad_spec = ok_b;
+            bad_spec.spec = 4;
+            const std::string w = grow_config_warning(bad_spec, false, false, false);
+            CHECK(!w.empty() && w.find("requires --spec 8") != std::string::npos);
+        }
+        // suffix=1 -> warns
+        {
+            GrowSpecCaps sfx = ok_b;
+            sfx.suffix = true;
+            const std::string w = grow_config_warning(sfx, false, false, false);
+            CHECK(!w.empty() && w.find("requires --suffix-draft 0") != std::string::npos);
+        }
+        // batch != 1 -> warns
+        {
+            GrowSpecCaps b2 = ok_b;
+            b2.batch = 2;
+            const std::string w = grow_config_warning(b2, false, false, false);
+            CHECK(!w.empty() && w.find("requires --max-running 1") != std::string::npos);
+        }
+        // ram_grow_bg=2 alone without DFlash2 -> warns
+        {
+            GrowSpecCaps bg_only = ok_b;
+            bg_only.mid_grow = 0;
+            bg_only.mid_grow_spec = 0;
+            bg_only.dflash2 = false;
+            bg_only.spec = 1;
+            const std::string w = grow_config_warning(bg_only, false, true, true);
+            CHECK(!w.empty() && w.find("missing ram_mid_grow=1") != std::string::npos);
+        }
+        std::puts("P3 grow_config_warning: silent when all-0 or active, explicit diagnostics on every partial/mismatch");
     }
     GrowLatch latch;
     RamMidLatch shrink;

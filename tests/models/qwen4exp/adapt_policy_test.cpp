@@ -1,3 +1,4 @@
+#include <limits>
 // tests/models/qwen4exp/adapt_policy_test.cpp - CPU unit tests for P8-4 adaptive expert policy helpers.
 #include "models/qwen4exp/serve/adapt_policy.hpp"
 
@@ -207,12 +208,90 @@ void test_two_pointer_victim_preservation() {
     check(sw_off.empty(), "legacy tier_aware=false keeps 1-to-1 scan with immediate break");
 }
 
+void test_ram_grow_guard_auto_and_ssd_only_mask() {
+    AdaptPolicyConfig cfg_on;
+    cfg_on.tier_aware = true;
+    cfg_on.ssd_swaps_cap = 48;
+
+    // Explicit 0 keeps 0 (legacy parity)
+    auto p0 = resolve_ram_grow_guard_swaps(true, 0.0, cfg_on);
+    check(p0.want == 0 && !p0.is_auto, "explicit guard_swaps=0 stays disabled (auto=0)");
+
+    // Explicit 640 keeps 640
+    auto p640 = resolve_ram_grow_guard_swaps(true, 640.0, cfg_on);
+    check(p640.want == 640 && !p640.is_auto, "explicit guard_swaps=640 stays 640 (auto=0)");
+
+    // Explicit out-of-range clamps to 0 (legacy parity)
+    auto pbad = resolve_ram_grow_guard_swaps(true, 5000.0, cfg_on);
+    check(pbad.want == 0 && !pbad.is_auto, "explicit guard_swaps > 4096 resolves to 0");
+
+    // Omitted with tier_aware=1 auto-defaults to ssd_swaps_cap * 2 (96)
+    auto pauto = resolve_ram_grow_guard_swaps(false, 0.0, cfg_on);
+    check(pauto.want == 96 && pauto.is_auto, "omitted guard_swaps under tier_aware=1 auto-defaults to 96");
+
+    // Omitted with large ssd_swaps_cap clamps at 4096
+    AdaptPolicyConfig cfg_big = cfg_on;
+    cfg_big.ssd_swaps_cap = 3000;
+    auto pbig = resolve_ram_grow_guard_swaps(false, 0.0, cfg_big);
+    check(pbig.want == 4096 && pbig.is_auto, "omitted guard_swaps clamps ssd_cap*2 at 4096");
+
+    // Omitted with tier_aware=0 stays 0
+    AdaptPolicyConfig cfg_off = cfg_on;
+    cfg_off.tier_aware = false;
+    auto poff = resolve_ram_grow_guard_swaps(false, 0.0, cfg_off);
+    check(poff.want == 0 && !poff.is_auto, "omitted guard_swaps under tier_aware=0 stays 0");
+
+    // SSD-only guard mask: skips RAM-resident candidates and deduplicates SSD candidates
+    std::vector<FakeSwap> swaps = {
+        {5.0f, 0, 1, 10, 0},   // RAM (skip)
+        {4.8f, 0, 2, 11, 0},   // SSD (#1 guarded)
+        {4.5f, 0, 3, 12, 0},   // RAM (skip)
+        {4.2f, 0, 2, 13, 0},   // SSD duplicate (already guarded)
+        {4.0f, 1, 4, 14, 1},   // SSD (#2 guarded)
+        {3.8f, 1, 5, 15, 1},   // SSD (beyond want=2)
+    };
+    auto is_ram = [](int32_t l, int32_t e) { return l == 0 && (e == 1 || e == 3); };
+    std::vector<uint8_t> guard;
+    size_t guarded = 0, skipped_ram = 0;
+    basalt::models::qwen4exp::serve::build_ram_grow_guard_mask(swaps, 2, 8, {2, true}, is_ram, guard, guarded, skipped_ram);
+    check(guarded == 2, "SSD-only mask guards exactly want=2 distinct SSD experts");
+    check(skipped_ram == 2, "SSD-only mask skips 2 RAM-resident candidates without consuming budget");
+    check(guard[0 * 8 + 1] == 0 && guard[0 * 8 + 3] == 0, "RAM-resident candidates are not marked in guard mask");
+    check(guard[0 * 8 + 2] == 1 && guard[1 * 8 + 4] == 1, "top 2 SSD candidates are marked in guard mask");
+    check(guard[1 * 8 + 5] == 0, "3rd SSD candidate beyond want=2 is not marked");
+
+    using namespace basalt::models::qwen4exp::serve;
+    build_ram_grow_guard_mask(swaps, 2, 8, {4, false}, is_ram, guard, guarded, skipped_ram);
+    check(guarded == 4 && !skipped_ram && guard[1] && guard[2] && guard[3] && guard[12] && !guard[13],
+          "explicit budget counts RAM and skips duplicates");
+    for (double v : {1.5, std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(), 1e100}) {
+        const auto bad = resolve_ram_grow_guard_swaps(true, v, cfg_on);
+        check(!bad.is_auto && !bad.want, "invalid explicit guard never enables auto");
+    }
+    size_t retries = 0;
+    std::vector<size_t> attempts;
+    auto scarce = [&](RamGrowGuardPlan budget, size_t& count, uint64_t& bytes) {
+        attempts.push_back(budget.want);
+        build_ram_grow_guard_mask(swaps, 2, 8, budget, is_ram, guard, count, skipped_ram);
+        bytes = (3 - count) * 6;
+        return bytes != 0;
+    };
+    check(plan_with_ram_guard({4, true}, 64, retries, scarce) && retries == 3 &&
+          attempts == std::vector<size_t>({4, 2, 1, 0}), "empty then too small: halve through zero");
+    check(plan_with_ram_guard({4, true}, 24, retries, scarce) && retries == 1, "stop exactly at quarter width");
+    check(!plan_with_ram_guard({3, false}, 64, retries, scarce) && !retries, "explicit failure never retries");
+    check(plan_with_ram_guard({2, false}, 64, retries, scarce) && !retries, "explicit short plan never retries");
+    check(!plan_with_ram_guard({0, true}, 64, retries, [](auto, size_t&, uint64_t&) { return false; }) && !retries,
+          "unguarded failure terminates");
+}
+
 int main() {
     test_default_on_and_legacy_fallback_parity();
     test_tier_aware_hysteresis_and_ram_priority();
     test_two_pointer_victim_preservation();
     test_ssd_cap_filter_preserves_ram_behind_ssd();
     test_prompt_seed_legacy_vs_expanded();
+    test_ram_grow_guard_auto_and_ssd_only_mask();
     std::printf("\n%d failure(s)\n", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

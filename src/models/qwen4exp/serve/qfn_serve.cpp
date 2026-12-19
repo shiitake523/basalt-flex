@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_serve.cpp - Flash-Next's engine handed to the shared server: the slots' sessions, the model they
 // belong to, and the checks that run in place of serving.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/grow_caps.hpp"
 #include "basalt/model/batch_check.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -71,6 +72,10 @@ int QfnEngine::init_slots() {
     // (the idle link; the windows measure what the copies reach beside the pool)
     drive.d.bus_gbps = main_link_gbps;   // the probe seeds it; the batch windows' own copies then set it (QfnEngine::measure_link)
     ver.set_staged_link(main_link_gbps > 0.0 ? main_link_gbps : basalt::kernels::kStagedLinkGBps);
+    if (const std::string w = basalt::core::grow_config_warning(
+            decode_grow_spec_caps(), decode_grow_enabled(), o.explicit_spec_zero, no_spec);
+        !w.empty())
+        basalt::log::warn("basalt serve", "%s", w.c_str());
     return 0;
 }
 

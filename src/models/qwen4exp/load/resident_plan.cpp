@@ -101,8 +101,8 @@ int resident_plan(Context& context) {
     // them again, so fewer, longer chunks read faster and that card keeps the larger cap; so do cards in a mode of their
     // own (gpu-mode peer, layer split).
     const bool experts_in_vram = cache_fill_bytes >= expert_total_bytes;
-    const int64_t kMaxAutoChunk = o.gpus.cards.size() <= 1 && experts_in_vram ? 16384
-                                  : basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 65536 : 16384;
+    int64_t kMaxAutoChunk = o.gpus.cards.size() <= 1 && experts_in_vram ? 16384
+                            : basalt::kernels::cpu::expert_layout().max_blob > (3u << 19) ? 65536 : 16384;
     int64_t auto_ceiling = std::max<int64_t>(8192, std::min<int64_t>(o.prefill_auto_max, o.max_context));
     if (o.prefill_auto_fit && !o.resident_cpu_experts) auto_ceiling = 8192;
     // The peer tiers' fill (gpu-mode peer, the shared driver over TierPeers): 0, or the start's exit code.  With

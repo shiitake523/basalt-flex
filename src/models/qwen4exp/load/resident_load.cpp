@@ -1,4 +1,6 @@
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/prefill/chunk_plan.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -16,6 +18,10 @@ int resident_load(Context& context) {
     auto& srcp = *context.srcp;
     auto& auto_resident_bytes = *context.auto_resident_bytes;
     auto& xcache = *context.xcache;
+    auto& host_res = *context.host_res;
+    auto& multi_gpu = *context.multi_gpu;
+    auto& pipe_want = *context.pipe_want;
+    auto& xpeers = *context.xpeers;
     auto& kv_tail_slots = *context.kv_tail_slots;
     auto& cache_fill_bytes = *context.cache_fill_bytes;
     auto& peer = *context.peer;
@@ -161,6 +167,36 @@ int resident_load(Context& context) {
             basalt::log::error("basalt generate", "CPU expert residency: %s", err.c_str());
             return 1;
         }
+        // Run after the complement (if any) and peer setup. A file fallback has no pinned bytes.
+        if (o.prefill_auto_fit) context.after->push_back([&, resident_ok](std::string&) {
+            const bool single_gpu = o.gpus.cards.size() <= 1 && !multi_gpu && !pipe_want && !peer.valid() &&
+                                    xpeers.empty() && stages.empty();
+            if (!single_gpu) return true;
+            uint64_t off_vram = 0, pinned_off_vram = 0;
+            const auto& lay = basalt::kernels::cpu::expert_layout();
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const uint64_t b = lay.blob_bytes(l);
+                for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                    const size_t idx = (size_t) (l * g.n_expert + ex);
+                    const bool on_vram = idx < host_res.size() ? host_res[idx] >= 0 : xcache.slot_of(l, ex) >= 0;
+                    if (on_vram) continue;
+                    off_vram += b;
+                    if (resident_ok && srcp != nullptr && srcp->pinned(l, ex)) pinned_off_vram += b;
+                }
+            }
+            const double cap_exp = basalt::core::exp_flag("prefill_low_pin_cap", 16384.0);
+            const int64_t cap = basalt::prefill::low_pin_auto_chunk_cap(
+                {o.prefill_auto_fit, single_gpu, off_vram, pinned_off_vram,
+                 cap_exp});
+            if (cap > 0 && (auto_ceiling > cap || kMaxAutoChunk > cap)) {
+                auto_ceiling = std::min<int64_t>(auto_ceiling, cap);
+                kMaxAutoChunk = std::min<int64_t>(kMaxAutoChunk, cap);
+                basalt::log::info("basalt generate",
+                                  "prompt chunk auto capped to %lld tokens (low pinned off-VRAM share %.0f%%)",
+                                  (long long) cap, 100.0 * (double) pinned_off_vram / (double) off_vram);
+            }
+            return true;
+        });
     }
     // the peer's swaps keep their experts in RAM or on a GPU, never only in the file
     if (o.peer_exclusive && peer.valid() && srcp == &src && src.complement_ready()) peer.set_exclusive(&src);

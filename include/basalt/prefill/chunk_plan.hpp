@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <utility>
 #include <vector>
@@ -62,6 +63,30 @@ inline std::vector<int64_t> chunk_list(int64_t tokens, int64_t chunk, int64_t he
         at += T;
     }
     return v;
+}
+
+/// Inputs for capping bare `--prefill auto` chunk size when most off-VRAM experts are not pinned in RAM
+/// (where huge borrowed chunks trigger heavy pageable/file H2D refills and starve VRAM hits during prefill).
+struct LowPinAutoChunkInput {
+    bool prefill_auto_fit = false;        ///< bare `--prefill auto` only (false for explicit `auto:N` or `N`)
+    bool single_gpu = false;              ///< single GPU without multi-GPU, pipeline, or peer tiers
+    uint64_t off_vram_bytes = 0;          ///< total expert bytes outside VRAM (0 when all experts fit in VRAM)
+    uint64_t pinned_off_vram_bytes = 0;   ///< off-VRAM expert bytes page-locked in RAM
+    double cap_override = 16384;         ///< `--exp prefill_low_pin_cap` (<= 0 disables; default 16384)
+    double min_pinned_share = 0.50;       ///< threshold below which the low-pinned cap applies
+};
+
+/// Returns the 256-aligned chunk cap (>= 256) for bare `--prefill auto`, or 0 when no cap applies.
+inline int64_t low_pin_auto_chunk_cap(const LowPinAutoChunkInput& in) {
+    if (!in.prefill_auto_fit || !in.single_gpu || in.off_vram_bytes == 0 || in.cap_override <= 0) return 0;
+    const uint64_t pinned = std::min(in.pinned_off_vram_bytes, in.off_vram_bytes);
+    const double share = (double) pinned / (double) in.off_vram_bytes;
+    if (share >= in.min_pinned_share) return 0;
+    // 2^63 is the first out-of-range positive double. INT64_MAX rounds up to it.
+    if (!std::isfinite(in.cap_override) || in.cap_override >= 0x1p63 || std::trunc(in.cap_override) != in.cap_override)
+        return 0;
+    const int64_t aligned = ((int64_t) in.cap_override / 256) * 256;
+    return aligned >= 256 ? aligned : 256;
 }
 
 }  // namespace basalt::prefill

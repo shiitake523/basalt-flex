@@ -1073,6 +1073,12 @@ if(BUILD_TESTING)
   target_link_libraries(expert_cache_per_layer_test PRIVATE model_qwen4exp_engine)
   basalt_gpu_test(NAME expert_cache_per_layer_test COMMAND expert_cache_per_layer_test)
   set_tests_properties(expert_cache_per_layer_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+  add_executable(regrow_refill_test tests/models/qwen4exp/serve/regrow_refill_test.cpp)
+  target_include_directories(regrow_refill_test PRIVATE src)
+  target_link_libraries(regrow_refill_test PRIVATE warnings)
+  basalt_embed_manifest(regrow_refill_test)
+  basalt_cpu_test(NAME regrow_refill_test COMMAND regrow_refill_test)
+
   add_executable(expert_cache_segmented_test tests/core/expert_cache_segmented_test.cpp)
   target_link_libraries(expert_cache_segmented_test PRIVATE model_qwen4exp_engine)
   basalt_gpu_test(NAME expert_cache_segmented_test COMMAND expert_cache_segmented_test)
@@ -1352,6 +1358,16 @@ endif()
 
 # speculative multi-slot batch identity (`--serve --batch 2..64 --spec 8` vs `--batch 1`, cold + warm replay;
 # configure with -DBASALT_BATCH_IDENTITY_MODEL=/path/to/model.basalt and optional -DBASALT_BATCH_IDENTITY_ARGS=...)
+# a sampled window queues its head sampling after the host serves its rings: with the stream's queue nearly full, a
+# launch before that blocked in the driver while the window waited for the host (#1806). The test's fill (FILL=1019) is
+# tuned to the ~1021-entry queue measured on Windows; BASALT_WINDOW_FILL sets another driver's
+if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME window_fill_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/window_fill_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} -- ${BASALT_BATCH_IDENTITY_ARGS})
+  set_tests_properties(window_fill_test PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
+endif()
+
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME batch_spec_identity_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/batch_spec_identity_test.py
@@ -2607,6 +2623,10 @@ if(BASALT_MODEL_QWEN4EXP)
 endif()
 if(BUILD_TESTING)
   if(BASALT_MODEL_QWEN4EXP)
+  add_executable(prefill_cancel_stream_sync_test tests/models/qwen4exp/prefill/prefill_cancel_stream_sync_test.cpp)
+  target_link_libraries(prefill_cancel_stream_sync_test PRIVATE model_qwen4exp_prefill ${_gpu_runtime_target})
+  basalt_gpu_test(NAME prefill_cancel_stream_sync_test COMMAND prefill_cancel_stream_sync_test)
+  set_tests_properties(prefill_cancel_stream_sync_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   # the fused int8 experts against a double-precision reference and the MMQ path (exit 77 without int8 tensor cores)
   add_executable(prefill_fused_moe_test tests/models/qwen4exp/prefill/prefill_fused_moe_test.cpp)
   target_link_libraries(prefill_fused_moe_test PRIVATE model_qwen4exp_moe_fused ${_gpu_runtime_target})

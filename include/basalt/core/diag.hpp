@@ -27,6 +27,12 @@ inline Diag& diagnostics() {
     return d;
 }
 
+// Whether experiment gate `name` (--exp name=V) was explicitly given on the command line.
+inline bool exp_flag_set(const char* name) {
+    const auto& m = diagnostics().exp;
+    return m.find(name) != m.end();
+}
+
 // The value of experiment gate `name` (--exp name=V), or `def` when it was not given.
 inline double exp_flag(const char* name, double def = 0.0) {
     const auto& m = diagnostics().exp;

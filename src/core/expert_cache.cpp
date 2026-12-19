@@ -241,16 +241,24 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    auto retire = [&] {
+        live_slots_ = slots_within(mapped_bytes());
+        for (int32_t& slot : residency_)
+            if (slot >= live_slots_) {
+                slot = kNotResident;
+                --admitted_;
+            }
+    };
     for (int64_t i = mapped_segs_ - 1; i >= keep; --i) {
         if (!vmm::unmap(base_ + seg_off_[(size_t) i], (uint64_t) seg_size_[(size_t) i], segs_[(size_t) i])) {
             err = "the driver refused to release an expert-cache segment";
-            live_slots_ = slots_within(mapped_bytes());
+            retire();
             return false;
         }
         segs_[(size_t) i] = 0;
         mapped_segs_ = i;
     }
-    live_slots_ = slots_within(mapped_bytes());
+    retire();
     return true;
 }
 
@@ -412,6 +420,14 @@ void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) cons
     hi = (layer == n_layers_ - 1) ? slots_ : (layer + 1) * q;
 }
 
+bool ExpertCache::restore(int64_t layer, int64_t expert, int32_t slot) {
+    if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_ || slot < 0 || slot >= slots()) return false;
+    int32_t& at = residency_[(size_t) (layer * n_expert_ + expert)];
+    if (at == kNotResident) ++admitted_;   // the shrink's retirement counted it out
+    at = slot;
+    return true;
+}
+
 int32_t ExpertCache::slot_of(int64_t layer, int64_t expert) const {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     return residency_[(size_t) (layer * n_expert_ + expert)];
@@ -427,24 +443,26 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
         if (layer_next_.empty()) return kNotResident;
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
+        hi = std::min(hi, slots());
         if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
         residency_[at] = layer_next_[(size_t) layer]++;
         ++admitted_;
         return residency_[at];
     }
-    if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
+    if (next_free_ >= slots()) return kNotResident;   // full: no eviction, deliberately - see the header
+    ++admitted_;
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;
 }
 
 uint8_t* ExpertCache::device_slot(int32_t slot) {
-    if (slot < 0 || slot >= slots_) return nullptr;
+    if (slot < 0 || slot >= slots()) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }
 
 const uint8_t* ExpertCache::device_slot(int32_t slot) const {
-    if (slot < 0 || slot >= slots_) return nullptr;
+    if (slot < 0 || slot >= slots()) return nullptr;
     if (!off_.empty()) return base_ + off_[(size_t) slot];
     return base_ + (size_t) slot * (size_t) blob_;
 }

@@ -131,7 +131,7 @@ public:
     int64_t full_slots() const { return slots_; }
     /// Slots actually claimed.  Not the same as `slots()` - the cache does not evict, so a run that routes
     /// fewer distinct experts than there are slots leaves the rest empty.
-    int64_t resident() const { return per_layer_ ? admitted_ : next_free_; }
+    int64_t resident() const { return admitted_; }
     /// The bytes of `slots()` (all of the arena unless shrunk); `full_bytes()`: of every slot.
     int64_t bytes() const { return slot_end(live_slots_); }
     int64_t full_bytes() const { return slot_end(slots_); }
@@ -141,8 +141,10 @@ public:
     /// one reserved address range backed by physical segments of that size (CUDA virtual memory management) instead of
     /// one cudaMalloc, so `shrink` can give the tail's VRAM back to the driver - for another program - and `grow` can
     /// take it again, while every slot keeps its address (the captured graphs, the verify plan's pointers and the
-    /// prompt path's loan all hold addresses into it).  0 (the default): one cudaMalloc.  The slots past `slots()`
-    /// after a shrink must hold no resident expert and no loan: the CALLER evicts them first (they become CPU misses).
+    /// prompt path's loan all hold addresses into it).  0 (the default): one cudaMalloc.  A shrink retires every
+    /// residency entry in the tail, so a new admission never takes an unmapped slot and a lookup misses until a grow
+    /// maps the tail again; the caller still removes those experts from its own host table, and after the grow's
+    /// refill names each refilled expert again (`restore`).
     void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
     /// **THE ELASTIC TAIL.**  With `tail_bytes` set before `open`/`open_sized` (and no segment size), the arena is
     /// segmented too: large segments up to the last `tail_bytes`, then segments of the driver's granularity, so the
@@ -177,6 +179,10 @@ public:
     /// rate that everything downstream is then sized against.
     int32_t admit(int64_t layer, int64_t expert);
 
+    /// A grow's refill put `(layer, expert)` back into `slot` (a live slot, the copy completed): the table names it
+    /// again, as the shrink's retirement had cleared it.  False for a bad index or a slot past the live count.
+    bool restore(int64_t layer, int64_t expert, int32_t slot);
+
     /// Publish a same-layer replacement after its slot copy has completed.
     void replace(int64_t layer, int32_t old_expert, int32_t new_expert) {
         auto& old = residency_[(size_t) layer * n_expert_ + old_expert];
@@ -187,7 +193,7 @@ public:
     /// **GIVE EACH LAYER ITS OWN SLOTS.**
     ///
     /// `admit` hands out slots in ARRIVAL ORDER from one counter shared by every layer
-    /// (`if (next_free_ >= slots_) return kNotResident;`).  A position looks at 10 experts in each layer, so
+    /// (`if (next_free_ >= slots()) return kNotResident;`).  A position looks at 10 experts in each layer, so
     /// the first `n_slots` distinct (layer, expert) pairs cover only the first few layers of POSITION 0 -
     /// the cache fills entirely inside the first position it ever sees and never changes again, so hits are
     /// confined to those few layers for the rest of the run.
@@ -256,7 +262,7 @@ private:
     int64_t blob_ = 0;
     int64_t next_free_ = 0;
     std::atomic<int64_t> fills_{0};
-    /// `per_layer_` off (the default) leaves `next_free_` as the only admission counter.
+    /// `per_layer_` off (the default) leaves `next_free_` as the admission cursor.
     bool per_layer_ = false;
     std::vector<int32_t> layer_next_;   ///< [n_layers] -> that layer's next free slot
     std::vector<uint64_t> off_;   // slot offsets (slots + 1 entries) when sized

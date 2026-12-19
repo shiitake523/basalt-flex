@@ -7,6 +7,7 @@
 #include <sstream>
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
+#include "regrow_refill.hpp"
 
 #include "basalt/core/host_plan.hpp"
 #include "basalt/core/ram_load.hpp"
@@ -322,7 +323,7 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
             }
         res_upload();
         if (!shrunk) return false;
-    } else if (mapped < xcache.full_bytes()) {
+    } else if (mapped < xcache.full_bytes() || regrow_refill_due(vram_evicted, xcache.slots())) {
         std::string gerr;
         if (!xcache.grow(mapped + ((int64_t) free_b - want_free), gerr)) note = " (" + gerr + ")";
         const int64_t live = xcache.slots();
@@ -330,16 +331,17 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
         std::vector<std::pair<int32_t, int32_t>> keep_out;
         struct Fill { int32_t slot; const uint8_t* b; int64_t bytes; int32_t layer, ex; bool file; };
         std::vector<Fill> fills;
+        std::vector<char> queued(host_res.size(), 0);
         for (const auto& [i, slot] : vram_evicted) {
             if (slot >= live) { keep_out.emplace_back(i, slot); continue; }
             const int64_t layer = i / g.n_expert;
             int64_t pick = i;
-            if (host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
+            if (queued[(size_t) i] || host_res[(size_t) i] >= 0) {   // back already (the adaptive tier): the layer's most-routed miss
                 pick = -1;
                 float best = -1.0f;
                 for (int64_t ex = 0; ex < g.n_expert; ++ex) {
                     const size_t j = (size_t) (layer * g.n_expert + ex);
-                    if (host_res[j] >= 0 || (src.complement_ready() && !src.has_resident(layer, ex))) continue;
+                    if (queued[j] || host_res[j] >= 0 || (src.complement_ready() && !src.has_resident(layer, ex))) continue;
                     const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[j];
                     if (u > best) { best = u; pick = (int64_t) j; }
                 }
@@ -354,7 +356,7 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
             const bool file = src.complement_ready() && !src.has_resident(layer, pick % g.n_expert);
             fills.push_back({slot, b, (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(layer),
                              (int32_t) layer, (int32_t) (pick % g.n_expert), file});
-            host_res[(size_t) pick] = slot;
+            queued[(size_t) pick] = 1;
         }
         {
             std::vector<std::pair<int32_t, int32_t>> ahead;
@@ -371,18 +373,27 @@ bool QfnEngine::vram_command(const std::string& cmd, std::string& e, bool for_sl
         if (repinning)
             std::sort(fills.begin(), fills.end(),
                       [](const Fill& x, const Fill& y) { return std::less<const uint8_t*>()(x.b, y.b); });
+        auto drain_failure = [&] {
+            std::string drain;
+            if (!xcache.sync_queued(drain)) e += "; " + drain;
+            return false;
+        };
         for (const Fill& f : fills) {
             if (repinning && !src.repin_wait(f.b, (uint64_t) f.bytes)) {
                 e = "VRAM: the RAM copy could not be registered again";
-                return false;
+                return drain_failure();
             }
             if (!xcache.fill_slot_queued(f.slot, f.b, ferr, f.bytes)) {
                 e = "VRAM: refilling the cache failed: " + ferr;
-                return false;
+                return drain_failure();
             }
         }
-        vram_evicted.swap(keep_out);
         if (!xcache.sync_queued(ferr)) { e = "VRAM: " + ferr; return false; }
+        for (const Fill& f : fills) {
+            host_res[(size_t) f.layer * g.n_expert + f.ex] = f.slot;
+            xcache.restore(f.layer, f.ex, f.slot);
+        }
+        vram_evicted.swap(keep_out);
         res_upload();
         relend();
         homes_after(live, true);
@@ -787,8 +798,7 @@ int QfnEngine::decode_grow_bg_mode() const {
     const basalt::core::GrowSpecCaps spec = decode_grow_spec_caps();
     if (spec.enabled()) return spec.bg_mode();
     if (!decode_grow_enabled()) return 0;
-    const int m = (int) basalt::core::exp_flag("ram_grow_bg", 0);
-    return m == 1 || m == 2 ? m : 0;
+    return basalt::core::plain_growth_mode(spec.grow_bg);
 }
 
 // The stage A drain (decode_grow's), its timestamps in `t`: joined, settled, applied, drained, synced, idle, checked.
@@ -834,32 +844,38 @@ basalt::core::GrowBgDriver& QfnEngine::grow_bg_driver() {
     h.drain = [this](bool device_sync, int64_t (&t)[7]) { grow_drain_boundary(device_sync, t); };
     h.on_gpu = [this](int32_t l, int32_t e) { return expert_on_gpu(l, e); };
     h.plan = [this](basalt::core::FileExpertSource::GrowPlan& plan, uint64_t width, std::string& why) {
-        // C-1 (--exp ram_grow_bg_guard_swaps=N, off: 0): the N experts the adaptive round would bring to the GPU
-        // first (its own ranking, read only) are left out of the plan, as if the GPU held them already; the
-        // publication still checks the GPU's real residents (h.on_gpu), and the swaps themselves are not touched
+        // C-1 / P2 (--exp ram_grow_bg_guard_swaps=N): the N experts the adaptive round would bring to the
+        // GPU first (its own ranking, read only) are left out of the plan, as if the GPU held them already; the
+        // publication still checks the GPU's real residents (h.on_gpu), and the swaps themselves are not touched.
+        // When omitted under adapt_tier_aware=1, guards up to min(4096, ssd_swaps_cap * 2) SSD candidates.
         const size_t n = (size_t) g.n_layers * (size_t) g.n_expert;
-        const double gs = basalt::core::exp_flag("ram_grow_bg_guard_swaps", 0);
-        const size_t want = gs >= 1 && gs <= 4096 ? (size_t) gs : 0;
+        const bool gs_set = basalt::core::exp_flag_set("ram_grow_bg_guard_swaps");
+        const double gs = gs_set ? basalt::core::exp_flag("ram_grow_bg_guard_swaps", 0.0) : 0.0;
+        const RamGrowGuardPlan gp = resolve_ram_grow_guard_swaps(gs_set, gs, adapt_policy);
+        const size_t want = gp.want;
         std::vector<uint8_t> guard;
-        size_t ranked = 0, guarded = 0;
-        if (want && drive.d.usage.size() == n && host_res.size() == n && (!xq_across || prof_rank.size() == n)) {
-            std::vector<Swap> swaps;
+        std::vector<Swap> swaps;
+        if (want && drive.d.usage.size() == n && host_res.size() == n && (!xq_across || prof_rank.size() == n))
             rank_swaps(swaps, xq_across);
-            ranked = swaps.size();
-            guard.assign(n, 0);
-            for (const Swap& s : swaps) {
-                if (guarded >= want) break;
-                const size_t i = (size_t) s.layer * (size_t) g.n_expert + (size_t) s.in;
-                if (i < n && !guard[i]) { guard[i] = 1; ++guarded; }
-            }
-        }
-        const bool ok = src.grow_plan(drive.d.usage.empty() ? nullptr : &drive.d.usage,
-                                      prof_rank.empty() ? nullptr : &prof_rank,
-                                      [this, &guard](int32_t l, int32_t e) {
-                                          const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
-                                          return expert_on_gpu(l, e) || (i < guard.size() && guard[i]);
-                                      },
-                                      width, plan, why);
+        const size_t ranked = swaps.size();
+        size_t guarded = 0, skipped_ram = 0, retries = 0;
+        auto attempt = [&](RamGrowGuardPlan budget, size_t& count, uint64_t& bytes) {
+            build_ram_grow_guard_mask(swaps, (size_t) g.n_layers, (size_t) g.n_expert, budget,
+                                      [this](int32_t l, int32_t e) { return src.has_resident(l, e); },
+                                      guard, guarded, skipped_ram);
+            count = guarded;
+            why.clear();
+            const bool planned = src.grow_plan(drive.d.usage.empty() ? nullptr : &drive.d.usage,
+                                               prof_rank.empty() ? nullptr : &prof_rank,
+                                               [this, &guard](int32_t l, int32_t e) {
+                                                   const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                                                   return expert_on_gpu(l, e) || (i < guard.size() && guard[i]);
+                                               },
+                                               width, plan, why);
+            bytes = plan.bytes;
+            return planned;
+        };
+        const bool ok = plan_with_ram_guard(gp, width, retries, attempt);
         if (ok && basalt::core::exp_flag("ram_grow_diag", 0) == 1) {   // P8-1 D-2: the plan, for RAM_GROW_SWAPS
             diag_plan_mask_.assign(n, 0);
             for (const auto& it : plan.items) {
@@ -872,9 +888,11 @@ basalt::core::GrowBgDriver& QfnEngine::grow_bg_driver() {
             diag_plan_hits_ = diag_plan_rounds_ = 0;
         }
         if (want)
-            basalt::log::raw("RAM_GROW_GUARD want=%llu ranked=%llu guarded=%llu planned=%llu ok=%d across=%d\n",
+            basalt::log::raw("RAM_GROW_GUARD want=%llu ranked=%llu guarded=%llu planned=%llu ok=%d across=%d auto=%d skipped_ram=%llu "
+                             "retries=%zu final_guarded=%zu\n",
                              (unsigned long long) want, (unsigned long long) ranked, (unsigned long long) guarded,
-                             (unsigned long long) plan.items.size(), ok ? 1 : 0, xq_across ? 1 : 0);
+                             (unsigned long long) plan.items.size(), ok ? 1 : 0, xq_across ? 1 : 0,
+                             gp.is_auto ? 1 : 0, (unsigned long long) skipped_ram, retries, guarded);
         return ok;
     };
     h.published = [this](const basalt::core::FileExpertSource::GrowStep& step, std::string& diag, int64_t& diag_ns) {

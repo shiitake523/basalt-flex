@@ -2,6 +2,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -157,6 +158,70 @@ inline void seed_usage_with_policy(std::vector<float>& usage, const std::vector<
     const float scale = (float) (kSeedTokens / (double) tokens);
     for (size_t i = 0; i < hist.size(); ++i)
         usage[i] = usage[i] * keep + (allow[i] ? scale * (float) hist[i] : 0.0f);
+}
+
+// P2: Decide how many top SSD-promotion candidates to exclude from RAM_MID_GROW background planning.
+// Explicit `--exp ram_grow_bg_guard_swaps=N` (including 0) keeps exact legacy behavior.
+// When omitted under `adapt_tier_aware=1`, automatically guards `min(4096, ssd_swaps_cap * 2)` SSD candidates.
+struct RamGrowGuardPlan {
+    size_t want = 0;
+    bool is_auto = false;
+};
+
+inline RamGrowGuardPlan resolve_ram_grow_guard_swaps(bool flag_set, double flag_val, const AdaptPolicyConfig& cfg) {
+    if (flag_set) {
+        const bool valid = std::isfinite(flag_val) && flag_val >= 1 && flag_val <= 4096 && std::trunc(flag_val) == flag_val;
+        const size_t w = valid ? (size_t) flag_val : 0;
+        return {w, false};
+    }
+    if (cfg.tier_aware && cfg.ssd_swaps_cap > 0) {
+        const size_t doubled = cfg.ssd_swaps_cap > 2048 ? 4096 : cfg.ssd_swaps_cap * 2;
+        return {doubled, true};
+    }
+    return {0, false};
+}
+
+// Explicit budgets count the original ranking, including RAM. Only auto skips RAM.
+template <class Swap, class IsOnRamFn>
+inline void build_ram_grow_guard_mask(const std::vector<Swap>& swaps, size_t n_layers, size_t n_expert, RamGrowGuardPlan budget,
+                                      IsOnRamFn&& is_on_ram, std::vector<uint8_t>& guard, size_t& guarded,
+                                      size_t& skipped_ram) {
+    const size_t n = n_layers * n_expert;
+    const size_t want = budget.want;
+    guard.assign(want ? n : 0, 0);
+    guarded = 0;
+    skipped_ram = 0;
+    if (want == 0 || n == 0) return;
+    for (const Swap& s : swaps) {
+        if (guarded >= want) break;
+        if (s.layer < 0 || s.in < 0) continue;
+        const size_t layer = (size_t) s.layer;
+        const size_t ex = (size_t) s.in;
+        if (layer >= n_layers || ex >= n_expert) continue;
+        if (budget.is_auto && is_on_ram(s.layer, s.in)) {
+            ++skipped_ram;
+            continue;
+        }
+        const size_t i = layer * n_expert + ex;
+        if (!guard[i]) {
+            guard[i] = 1;
+            ++guarded;
+        }
+    }
+}
+
+// Reuse the same ranking. A retry only changes the exclusion mask, never the publication checks.
+template <class Attempt>
+inline bool plan_with_ram_guard(RamGrowGuardPlan budget, uint64_t width, size_t& retries, Attempt attempt) {
+    retries = 0;
+    for (;;) {
+        size_t guarded = 0;
+        uint64_t bytes = 0;
+        const bool ok = attempt(budget, guarded, bytes);
+        if (!budget.is_auto || !budget.want || !guarded || (ok && bytes >= width / 4)) return ok;
+        budget.want /= 2;
+        ++retries;
+    }
 }
 
 }  // namespace basalt::models::qwen4exp::serve
