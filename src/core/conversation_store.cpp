@@ -529,13 +529,32 @@ NameKind name_kind(const std::string& name, const std::string& prefix) {
 
 ConversationStore::ConversationStore() = default;
 
-ConversationStore::~ConversationStore() {
+ConversationStore::~ConversationStore() { close(); }
+
+void ConversationStore::close() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
     }
     cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    std::lock_guard<std::mutex> lk(mu_);
+    entries_.clear();
+    parts_.clear();
+    queue_.clear();
+    read_bufs_.clear();
+    dir_.clear();
+    identity_ = 0;
+    budget_ = 0;
+    queue_bytes_ = 0;
+    writing_bytes_ = 0;
+    clock_ = 0;
+    next_id_ = 0;
+    stop_ = false;
+    busy_ = false;
+    open_ = false;
+    stats_ = {};
+    full_said_.store(false, std::memory_order_relaxed);
 }
 
 bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error) {

@@ -872,6 +872,49 @@ int main() {
         CHECK(st2.best(qb.data(), qb.size(), {}, true).tokens == 0);
         remove_dir(dir7);
     }
+    // M3: close() + reopen under a different expert_count/expert_norm identity isolates cached conversations,
+    // and reopening under the original identity restores them cleanly.
+    {
+        const std::string dir8 = dir + "/reopen_identity";
+        remove_dir(dir8);
+        const uint64_t id_k8 = conversation_store_hash("qwen4exp expert_count=8 expert_norm=none", 39, 1);
+        const uint64_t id_k6 = conversation_store_hash("qwen4exp expert_count=6 expert_norm=token_alpha", 46, 1);
+        CHECK(id_k8 != id_k6);
+
+        ConversationStore st;
+        std::string err;
+        st.set_row_cells(basalt::kernels::qsa_real_shapes().idx_block);
+        CHECK(st.open(dir8, id_k8, 1ull << 30, err));
+        CHECK(st.enabled());
+
+        std::vector<int32_t> ids(220);
+        for (size_t i = 0; i < ids.size(); ++i) ids[i] = 80000 + (int32_t) i;
+        SavedConversation saved = image(ids, {64, 128});
+        CHECK(st.put(SavedConversation(saved), 1ull << 30));
+        st.flush();
+
+        std::vector<int32_t> q(ids.begin(), ids.begin() + 180);
+        q.push_back(-5);
+        CHECK(st.best(q.data(), q.size(), {}, true).tokens == 128);
+
+        // Close and reopen under k=6 identity: k=8 conversation must NOT match.
+        st.close();
+        CHECK(!st.enabled());
+        CHECK(st.open(dir8, id_k6, 1ull << 30, err));
+        CHECK(st.enabled());
+        CHECK(st.best(q.data(), q.size(), {}, true).tokens == 0);
+
+        // Close and reopen under k=8 identity again: k=8 conversation MUST restore cleanly.
+        st.close();
+        CHECK(st.open(dir8, id_k8, 1ull << 30, err));
+        const auto m = st.best(q.data(), q.size(), {}, true);
+        CHECK(m.tokens == 128);
+        SavedConversation restored;
+        CHECK(st.load(m, restored, err));
+        check_cut(restored, saved, 128, saved.checkpoints[1]);
+        st.close();
+        remove_dir(dir8);
+    }
     std::vector<basalt::platform::DirFile> left;
     if (basalt::platform::list_files(dir, left))
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);

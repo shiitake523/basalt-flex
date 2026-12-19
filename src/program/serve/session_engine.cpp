@@ -7,6 +7,7 @@
 #include "prompt_window.hpp"
 #include "decode_loop.hpp"
 #include "hostreg_bench.hpp"
+#include "ram_cmd.hpp"
 #include "basalt/core/checkpoint_transfer.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/device.hpp"
@@ -75,10 +76,10 @@ public:
             basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB kept leaves first");
         if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
-            std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
-            if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
-            const uint64_t identity = basalt::core::conversation_store_hash_file(
-                o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
+            int64_t ek = 0;
+            std::string enorm;
+            extract_expert_identity(session().info_words(), ek, enorm);
+            const uint64_t identity = disk_identity(ek, enorm);
             std::string de;
             disk.set_row_cells(session().disk_row_cells());
             if (o.prompt_cache <= 0) {
@@ -110,6 +111,13 @@ public:
             vocab_ = std::move(pv);
         }
         return 0;
+    }
+    uint64_t disk_identity(int64_t expert_count, const std::string& expert_norm) const {
+        const std::string text = build_disk_identity_text(
+            model_.desc().arch, o.vision_in_engine, basalt::model::rope_flag_words(o.rope),
+            expert_count, expert_norm);
+        return basalt::core::conversation_store_hash_file(
+            o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
     }
     // the pack's quantization label (the model registry's, from its tensor formats) and the PCI bus ids of the cards this engine computes on, primary first: what a
     // benchmark row records
@@ -271,30 +279,7 @@ public:
     // would grow it; `step`: at most that much given back now); RAM alone: the figures, no change.  One reply line.
     bool ram_command(const std::string& cmd, std::string& e, std::string* reply) override {
         basalt::model::RamChange rc;
-        std::istringstream in(cmd.substr(3));
-        std::string w;
-        bool first = true;
-        auto whole = [](const std::string& s, long long& v) {
-            if (s.empty() || s.size() > 18 || s.find_first_not_of("0123456789") != std::string::npos) return false;
-            v = std::strtoll(s.c_str(), nullptr, 10);
-            return true;
-        };
-        while (in >> w) {
-            long long v = 0;
-            if (first && w.rfind("reclaim=", 0) == 0 && whole(w.substr(8), v) && v > 0 && v <= 4096 && !(in >> w)) {
-                rc.reclaim_cache_mib = v;
-                break;
-            }
-            if (first && whole(w, v)) rc.budget_mib = v;
-            else if (!first && w == "shrink") rc.shrink_only = true;
-            else if (!first && w.rfind("step=", 0) == 0 && whole(w.substr(5), v)) rc.step_mib = v;
-            else {
-                e = "expected: RAM [budget_mib [shrink] [step=<mib>]] or RAM reclaim=<1..4096 MiB>";
-                return false;
-            }
-            first = false;
-        }
-        if (rc.budget_mib > (int64_t) (UINT64_MAX >> 21)) { e = "RAM budget is too large"; return false; }
+        if (!parse_ram_command(cmd, rc, e)) return false;
         std::string line;
         if (const basalt::model::Result r = session().set_ram_budget(rc, line); !r.ok()) {
             e = r.message;
@@ -330,14 +315,7 @@ public:
             e = "expected: EXPERT <4|6|8|12|16> [none|token_alpha]";
             return false;
         }
-        std::string out_line;
-        if (const basalt::model::Result r = session().set_expert_config(ec, out_line); !r.ok()) {
-            e = r.message;
-            return false;
-        }
-        // Invalidate all host-side conversation / prefix / checkpoint / draft caches whenever the engine switched
-        // (status=ok or cache_cleared=1); keep them intact on status=noop.
-        if (out_line.find("status=noop") == std::string::npos) {
+        auto invalidate_host_caches = [&]() {
             ckd_finish();
             live.clear();
             live_imgs.clear();
@@ -371,6 +349,34 @@ public:
                 while (conversations->size() > 0) (void) conversations->take(0);
             }
             if (disk.enabled()) disk.flush();
+        };
+
+        std::string out_line;
+        const basalt::model::Result r = session().set_expert_config(ec, out_line);
+        // Invalidate all host-side caches on switch (status=ok) AND whenever device state was cleared before rollback/failure.
+        if (expert_switch_invalidates_host_cache(r.ok(), out_line, r.message)) {
+            invalidate_host_caches();
+        }
+        if (!r.ok()) {
+            e = r.message;
+            return false;
+        }
+        // Reopen disk conversation cache under the new (expert_count, expert_norm) identity after a real switch.
+        if (out_line.find("status=noop") == std::string::npos && disk.enabled()) {
+            disk.flush();
+            disk.close();
+            int64_t new_ek = 0;
+            std::string new_norm;
+            extract_expert_identity(out_line, new_ek, new_norm);
+            if (new_ek <= 0) extract_expert_identity(session().info_words(), new_ek, new_norm);
+            const uint64_t new_id = disk_identity(new_ek, new_norm);
+            std::string de;
+            if (!disk.open(o.conversation_cache_dir, new_id, (uint64_t) o.conversation_cache_disk_mib << 20, de)) {
+                basalt::log::warn("basalt serve", "conversation cache on disk off after EXPERT switch: %s", de.c_str());
+                if (conversations) conversations->set_spill(false);
+            } else if (conversations) {
+                conversations->set_spill(true);
+            }
         }
         if (out_line.empty() || out_line.back() != '\n') out_line.push_back('\n');
         if (reply != nullptr) *reply = out_line;

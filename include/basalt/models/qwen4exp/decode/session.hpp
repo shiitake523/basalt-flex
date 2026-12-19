@@ -21,11 +21,18 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 namespace basalt::core {
+
+/// Allocation width for MoE routing scratch (`ids`/`weights`): covers up to the maximum allowed live `k=16`
+/// without resizing the session arena during `EXPERT` switches.
+inline int64_t session_moe_alloc_k(const ModelGeometry& g, int64_t k) {
+    return std::min<int64_t>(g.n_expert, std::max<int64_t>(k, int64_t{16}));
+}
 
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
 /// handoff between the GPU and the CPU expert pool.

@@ -1034,6 +1034,13 @@ if(BUILD_TESTING)
   target_link_libraries(conversation_store_test PRIVATE model_qwen4exp_engine)
   basalt_cpu_test(NAME conversation_store_test COMMAND conversation_store_test)
   set_tests_properties(conversation_store_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+  # H1 / H2 / M1 / M3 safety patch regression checks (CPU only)
+  add_executable(safety_patch_test tests/program/safety_patch_test.cpp)
+  target_include_directories(safety_patch_test PRIVATE src/program/serve include)
+  target_link_libraries(safety_patch_test PRIVATE model_qwen4exp_engine warnings)
+  basalt_embed_manifest(safety_patch_test)
+  basalt_cpu_test(NAME safety_patch_test COMMAND safety_patch_test)
+  set_tests_properties(safety_patch_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 60)
   # The transfer-failure paths are reached by GNU ld's --wrap, which symbolizes the runtime calls. The Windows
   # linker has no equivalent, so that one program is not built here; the same source builds the ordinary snapshot
   # test above, which does port.

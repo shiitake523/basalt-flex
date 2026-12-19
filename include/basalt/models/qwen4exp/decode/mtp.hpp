@@ -102,6 +102,7 @@ public:
     /// It never waits: the host may be holding up a window on the same card.
     int draft_more(int have, int32_t* drafts, float* probs);
     uint64_t vram_bytes() const { return vram_; }
+    int64_t k_alloc() const { return k_alloc_; }
     /// The draft layer's K/V state (read-only: the serve state check hashes it)
     const QsaState& kv_state() const { return st_; }
     /// KV streaming: refill the ring of the drafter's window from its host copy for a sequence that continues at
@@ -418,6 +419,7 @@ private:
     float* head_logits_ = nullptr;
     float* dummy_inj_ = nullptr;
     int64_t cap_ = 0, attn_scratch_floats_ = 0;
+    int64_t k_alloc_ = 0;
 };
 
 }  // namespace basalt::core

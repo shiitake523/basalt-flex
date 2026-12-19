@@ -60,6 +60,8 @@ public:
     /// Creates `dir` if needed and indexes the files written under `identity`.  `budget` bytes of files at most (every
     /// identity's files count).  False with `error` when the directory cannot be used.
     bool open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error);
+    /// Stops the writer thread and clears all in-memory index/stats so the store may be reopened under another identity.
+    void close();
     bool enabled() const { return open_; }
 
     /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and control-vector

@@ -62,7 +62,8 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
     n += qsa_buffers_bytes(g, max_cells);
-    n += moe_buffers_bytes(g, k);
+    const int64_t moe_k = session_moe_alloc_k(g, k);
+    n += moe_buffers_bytes(g, moe_k);
     n += block_buffers_bytes(g);
     n += ple_hist_bytes();                       // the PLE's NG_HIST normalized history rows
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
@@ -124,8 +125,9 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     if (group.arena != nullptr) { s.kv_group = group.arena; s.kv_extra.push_back(group.arena); }
     qsa_buffers_init(g, max_cells, s.qsa_buf_arena, s.qsa_bufs);
 
-    s.moe_arena = take(moe_buffers_bytes(g, k));
-    moe_buffers_init(g, k, s.moe_arena, s.moe);
+    const int64_t moe_k = session_moe_alloc_k(g, k);
+    s.moe_arena = take(moe_buffers_bytes(g, moe_k));
+    moe_buffers_init(g, moe_k, s.moe_arena, s.moe);
     s.block_arena = take(block_buffers_bytes(g));
     block_buffers_init(g, s.block_arena, s.block);
     // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by

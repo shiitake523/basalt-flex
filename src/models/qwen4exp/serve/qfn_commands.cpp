@@ -347,6 +347,10 @@ bool QfnEngine::expert_command(const basalt::model::ExpertChange& c, std::string
     const ExpertNorm new_eff_norm = (new_k == g.trained_expert_used()) ? ExpertNorm::None : req_norm;
     const int64_t old_k = g.active_expert_used();
     const ExpertNorm old_eff_norm = g.use_token_alpha() ? ExpertNorm::TokenAlpha : ExpertNorm::None;
+    if (mtp_on && (new_k != old_k || new_eff_norm != old_eff_norm)) {
+        e = "expert_switch_unsupported_with_mtp";
+        return false;
+    }
 
     auto format_reply = [&](const char* status, int cache_cleared) -> std::string {
         size_t free_b = 0, total_b = 0;
@@ -393,7 +397,10 @@ bool QfnEngine::expert_command(const basalt::model::ExpertChange& c, std::string
             std::string ke;
             (void) kv_release(slot_state(b), kv_floor, ke, false, false);
         }
-        if (!zero_slot(b, e)) return false;
+        if (!zero_slot(b, e)) {
+            reply = format_reply("error", 1);
+            return false;
+        }
     }
     if (kv_floor > 0) {
         std::string ke;
@@ -419,9 +426,11 @@ bool QfnEngine::expert_command(const basalt::model::ExpertChange& c, std::string
         std::string rb_err;
         if (!rebuild_k_workspaces(old_k, old_eff_norm, rb_err)) {
             expert_fatal_ = true;
+            reply = format_reply("error", 1);
             e = rebuild_err + " (rollback_failed: " + rb_err + ")";
             return false;
         }
+        reply = format_reply("error", 1);
         e = rebuild_err + " (rolled_back)";
         return false;
     }
